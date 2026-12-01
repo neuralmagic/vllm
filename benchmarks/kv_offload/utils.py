@@ -587,14 +587,22 @@ class BurstDriver:
                     file=log,
                     flush=True,
                 )
-            fs_write_bytes = self._wait_counter_settles(self.WRITE_BYTES) - write_before
-            print(
-                f"fs write bytes after priming: {fs_write_bytes}", file=log, flush=True
-            )
+            self._wait_counter_settles(self.WRITE_BYTES)
 
             repeats = []
+            fs_write_bytes = 0
             for rep in range(spec.repeats):
                 self._reset()
+                if rep == 0:
+                    # The reset drains the FS tier's thread pool before it
+                    # succeeds, so every cascade from priming has landed and
+                    # the write counter is final here.
+                    fs_write_bytes = self._counter(self.WRITE_BYTES) - write_before
+                    print(
+                        f"fs write bytes after priming: {fs_write_bytes}",
+                        file=log,
+                        flush=True,
+                    )
                 read_before = self._counter(self.READ_BYTES)
                 ttft_ms, submit_offset_ms = self._burst(prompts, spec.stagger_ms)
                 read_bytes = self._counter(self.READ_BYTES) - read_before
