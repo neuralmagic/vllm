@@ -7,17 +7,21 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import random
 import signal
 import socket
+import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 if TYPE_CHECKING:
-    from benchmark_tiering import Scenario
+    from benchmark_tiering import BurstScenario, Scenario
 
 
 VLLM_GRACEFUL_SHUTDOWN_TIMEOUT_S = 45.0
@@ -220,6 +224,9 @@ class VLLMServer:
     def start(self) -> None:
         env = dict(os.environ, PYTHONHASHSEED="0")
         env.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
+        # Exposes /reset_prefix_cache, which burst scenarios use to evict the
+        # GPU and CPU tiers between the priming pass and each burst.
+        env.setdefault("VLLM_SERVER_DEV_MODE", "1")
         cmd = [
             "vllm",
             "serve",
@@ -531,3 +538,191 @@ class GuideLLM:
         benchmark.pop("requests", None)
         json_path.write_text(json.dumps(report, indent=2))
         return {k: v for k, v in result.items() if v is not None}
+
+
+class BurstDriver:
+    """Drives a `BurstScenario` against a running server.
+
+    Primes each prompt once so its blocks reach the FS tier, resets the GPU
+    and CPU tiers (secondary tiers keep their data across a reset), then
+    resubmits the prompts back to back in the listed order and records each
+    request's latency. Requests ask for one output token, so a request's
+    latency is its time to first token plus one decode step. The FS tier's
+    read-bytes delta per burst comes from `/metrics`.
+    """
+
+    RESET_PATH = "/reset_prefix_cache?reset_external=true&reset_running_requests=false"
+    READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
+    WRITE_BYTES = "vllm:kv_offload_tiering_write_bytes"
+    # Token ids in this range exist in every tokenizer the benchmark targets
+    # and avoid the special tokens at the start of the vocabulary.
+    TOKEN_ID_RANGE = (1000, 20000)
+    RESET_TIMEOUT_S = 120.0
+    SETTLE_POLLS = 3  # consecutive 1 s polls with unchanged write bytes
+
+    def __init__(
+        self,
+        port: int,
+        model: str,
+        random_seed: int,
+        request_timeout_s: float = 1800.0,
+    ) -> None:
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.model = model
+        self.random_seed = random_seed
+        self.request_timeout_s = request_timeout_s
+
+    def run(self, spec: BurstScenario, log_path: Path) -> dict:
+        prompts = [
+            self._prompt(index, n_tokens)
+            for index, n_tokens in enumerate(spec.prompt_tokens)
+        ]
+        with log_path.open("w") as log:
+            write_before = self._counter(self.WRITE_BYTES)
+            prime_ms = []
+            for index, prompt in enumerate(prompts):
+                prime_ms.append(self._complete(prompt))
+                print(
+                    f"prime {index}: {len(prompt)} tokens {prime_ms[-1]:.0f} ms",
+                    file=log,
+                    flush=True,
+                )
+            fs_write_bytes = self._wait_counter_settles(self.WRITE_BYTES) - write_before
+            print(
+                f"fs write bytes after priming: {fs_write_bytes}", file=log, flush=True
+            )
+
+            repeats = []
+            for rep in range(spec.repeats):
+                self._reset()
+                read_before = self._counter(self.READ_BYTES)
+                ttft_ms, submit_offset_ms = self._burst(prompts, spec.stagger_ms)
+                read_bytes = self._counter(self.READ_BYTES) - read_before
+                repeats.append(
+                    {
+                        "ttft_ms": ttft_ms,
+                        "submit_offset_ms": submit_offset_ms,
+                        "fs_read_bytes": read_bytes,
+                    }
+                )
+                print(
+                    f"burst {rep}: ttft ms {[round(t) for t in ttft_ms]} "
+                    f"fs read bytes {read_bytes}",
+                    file=log,
+                    flush=True,
+                )
+
+        pooled = [t for r in repeats for t in r["ttft_ms"]]
+        result = {
+            "ttft_mean": statistics.fmean(pooled),
+            "ttft_p50": statistics.median(pooled),
+            "ttft_max": max(pooled),
+            "prompt_tokens": list(spec.prompt_tokens),
+            "prime_ttft_ms": prime_ms,
+            "fs_write_bytes": fs_write_bytes,
+            "repeats": repeats,
+        }
+        log_path.with_name("burst.json").write_text(json.dumps(result, indent=2))
+        return result
+
+    def _prompt(self, index: int, n_tokens: int) -> list[int]:
+        rng = random.Random(f"{self.random_seed}-{index}")
+        return [rng.randrange(*self.TOKEN_ID_RANGE) for _ in range(n_tokens)]
+
+    def _post(self, path: str, body: dict | None, timeout: float) -> bytes:
+        data = json.dumps(body).encode() if body is not None else b""
+        request = Request(
+            self.base_url + path,
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        return urlopen(request, timeout=timeout).read()
+
+    def _complete(self, prompt: list[int]) -> float:
+        """Send one prompt for a single output token; returns latency in ms."""
+        body = {
+            "model": self.model,
+            "prompt": prompt,
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        start = time.perf_counter()
+        try:
+            self._post("/v1/completions", body, self.request_timeout_s)
+        except HTTPError as e:
+            raise RuntimeError(
+                f"completion failed: HTTP {e.code} {e.read()[:500]!r}"
+            ) from None
+        return (time.perf_counter() - start) * 1000
+
+    def _burst(
+        self, prompts: list[list[int]], stagger_ms: int
+    ) -> tuple[list[float], list[float]]:
+        """Submit prompts back to back; returns latencies and submit offsets."""
+        n = len(prompts)
+        ttft_ms: list[float] = [0.0] * n
+        submit_offset_ms: list[float] = [0.0] * n
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(n + 1)
+
+        def submit(index: int) -> None:
+            try:
+                barrier.wait()
+                time.sleep(index * stagger_ms / 1000)
+                submit_offset_ms[index] = (time.perf_counter() - start) * 1000
+                ttft_ms[index] = self._complete(prompts[index])
+            except BaseException as e:  # reported below on the main thread
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=submit, args=(i,), daemon=True) for i in range(n)
+        ]
+        for t in threads:
+            t.start()
+        start = time.perf_counter()
+        barrier.wait()
+        for t in threads:
+            t.join()
+        if errors:
+            raise RuntimeError(f"burst request failed: {errors[0]}") from errors[0]
+        return ttft_ms, submit_offset_ms
+
+    def _reset(self) -> None:
+        """Evict the GPU and CPU tiers; retried while transfers are in flight."""
+        deadline = time.monotonic() + self.RESET_TIMEOUT_S
+        while True:
+            reply = json.loads(self._post(self.RESET_PATH, None, 60.0))
+            if reply.get("success"):
+                # Promotions are held briefly after a reset until the engine
+                # confirms no late DMA can touch freed primary memory.
+                time.sleep(1.0)
+                return
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"prefix cache reset did not succeed: {reply}")
+            time.sleep(1.0)
+
+    def _counter(self, name: str) -> int:
+        """Sum of a Prometheus counter over its labels; 0 when absent."""
+        text = urlopen(self.base_url + "/metrics", timeout=30).read().decode()
+        total = 0.0
+        for line in text.splitlines():
+            if not (
+                line.startswith(name + "{")
+                or line.startswith(name + " ")
+                or line.startswith(name + "_total{")
+                or line.startswith(name + "_total ")
+            ):
+                continue
+            total += float(line.rsplit(" ", 1)[1])
+        return int(total)
+
+    def _wait_counter_settles(self, name: str) -> int:
+        """Return the counter once it has been unchanged for SETTLE_POLLS polls."""
+        last, stable = self._counter(name), 0
+        while stable < self.SETTLE_POLLS:
+            time.sleep(1.0)
+            current = self._counter(name)
+            stable = stable + 1 if current == last else 0
+            last = current
+        return last
