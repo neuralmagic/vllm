@@ -26,6 +26,15 @@ Run one ad-hoc scenario:
         --fs-dir /mnt/nvme run --concurrency 16 --offload-block-size 1024 \
         --prefix-tokens 20000
 
+Run the FS-tier load bursts (per-request TTFT in submission order):
+    python benchmarks/kv_offload/benchmark_tiering.py --mode fs \
+        --fs-dir /mnt/nvme bench-scenario --scenario burst-4x16k \
+        burst-mixed-longest-first burst-mixed-shortest-first
+
+Run an ad-hoc burst, prompts listed in submission order:
+    python benchmarks/kv_offload/benchmark_tiering.py --mode fs \
+        --fs-dir /mnt/nvme burst --prompt-tokens 32768 16384 8192 4096
+
 List scenarios:
     python benchmarks/kv_offload/benchmark_tiering.py list
 
@@ -45,7 +54,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from utils import GuideLLM, KVCacheCalibration, VLLMServer
+from utils import BurstDriver, GuideLLM, KVCacheCalibration, VLLMServer
 
 """
 Parts of the benchmark are built for the gpt-oss-120b model.
@@ -94,6 +103,7 @@ METRICS = [
     "ttft_p50",
     "ttft_p95",
     "ttft_p99",
+    "ttft_max",
 ]
 
 
@@ -242,6 +252,72 @@ class Scenario:
         print(s)
 
 
+@dataclass
+class BurstScenario:
+    """A burst of concurrent single-turn loads from the FS tier.
+
+    Each prompt is primed once (prefilled, stored to the CPU tier and
+    cascaded to the FS tier), the GPU and CPU tiers are reset, and the prompts
+    are resubmitted back to back in the listed order, `repeats` times. The
+    per-request TTFT in submission order shows how the FS tier serves
+    concurrent loads: when the loads share the device they all finish
+    together at about k times the solo time; served one at a time they finish
+    at 1, 2, ..., k times the solo time. In `cpu` or `gpu` mode the reset
+    leaves nothing to load, so the same burst measures the recompute baseline.
+    """
+
+    name: str
+    desc: str
+    prompt_tokens: list[int]  # one prompt per request, in submission order
+    offload_block_size: int  # KV block_size (tokens) written to the FS tier
+    gpu: Capacity  # total GPU KV across all TP ranks
+    cpu: Capacity  # whole-model CPU tier budget
+    repeats: int = 3  # bursts per run; the prompts are primed once
+    stagger_ms: int = 20  # gap between consecutive submissions
+    _per_group_block_bytes: float | None = None
+
+    @property
+    def concurrency(self) -> int:
+        return len(self.prompt_tokens)
+
+    def max_per_request_bytes(self, per_group_block_bytes: float) -> float:
+        """KV bytes resident for the longest prompt plus its one output token."""
+        fa_blocks = (max(self.prompt_tokens) + 1) / BLOCK_SIZE
+        swa_blocks = 128 / BLOCK_SIZE  # gptoss has a sliding window of 128 tokens.
+        return (fa_blocks + swa_blocks) * per_group_block_bytes
+
+    def materialize(self, per_group_block_bytes: float) -> None:
+        self._per_group_block_bytes = per_group_block_bytes
+        max_per_request = self.max_per_request_bytes(per_group_block_bytes)
+        self.gpu.materialize(max_per_request)
+        self.cpu.materialize(max_per_request)
+
+    def describe(self) -> None:
+        def tier_str(t: Capacity) -> str:
+            bytes_s = f"{t.bytes / 1024**3:.1f}G" if t.bytes is not None else "?"
+            reqs_s = t.requests if t.requests is not None else "?"
+            return f"{bytes_s} ({reqs_s} requests)"
+
+        s = f"==== {self.name} == \n"
+        s += f" description: {self.desc}\n"
+        s += (
+            f"  burst of {self.concurrency} prompts (tokens, submission order)="
+            f"{self.prompt_tokens} repeats={self.repeats} "
+            f"stagger_ms={self.stagger_ms} offload_block_size="
+            f"{self.offload_block_size}\n"
+        )
+        s += f"  gpu={tier_str(self.gpu)}\n"
+        s += f"  cpu={tier_str(self.cpu)}\n"
+        if self.gpu.requests is not None:
+            over = "OVER" if self.concurrency > self.gpu.requests else "Under"
+            s += (
+                f"  requests: need {self.concurrency} vs gpu fits "
+                f"{self.gpu.requests} ({over}; the burst should fit so that "
+                "every load is admitted at once)\n"
+            )
+        print(s)
+
+
 QUICK = [
     Scenario(
         "fit-c16",
@@ -361,13 +437,47 @@ SCENARIOS = QUICK + [
     ),
 ]
 
+# Bursts of concurrent FS-tier loads. They take a few minutes each and need
+# `--mode fs`; in `cpu` or `gpu` mode they give the recompute baseline.
+BURSTS = [
+    BurstScenario(
+        "burst-4x16k",
+        "four equal 16K loads at once; device sharing makes all four finish"
+        " last, one-at-a-time service finishes them at 1, 2, 3, 4 x solo",
+        prompt_tokens=[16384] * 4,
+        offload_block_size=64,
+        gpu=Capacity(requests=6),
+        cpu=Capacity(requests=6),
+    ),
+    BurstScenario(
+        "burst-mixed-longest-first",
+        "32K, 16K, 8K and 4K loads submitted longest first; strict FCFS service"
+        " holds the three smaller loads behind the 32K one",
+        prompt_tokens=[32768, 16384, 8192, 4096],
+        offload_block_size=64,
+        gpu=Capacity(requests=6),
+        cpu=Capacity(requests=6),
+    ),
+    BurstScenario(
+        "burst-mixed-shortest-first",
+        "the same four loads submitted shortest first; the order-policy control"
+        " for burst-mixed-longest-first",
+        prompt_tokens=[4096, 8192, 16384, 32768],
+        offload_block_size=64,
+        gpu=Capacity(requests=6),
+        cpu=Capacity(requests=6),
+    ),
+]
+
+SCENARIOS = SCENARIOS + BURSTS
+
 
 class BenchmarkRun:
     """One benchmark run: cleanup, config, server, load, teardown."""
 
     def __init__(
         self,
-        spec: Scenario,
+        spec: Scenario | BurstScenario,
         mode: str,
         session_dir: Path,
         port: int,
@@ -385,6 +495,7 @@ class BenchmarkRun:
         self.guidellm = GuideLLM(
             port, max_seconds, PHASES, BENCH_TURNS, BENCH_RANDOM_SEED
         )
+        self.burst_driver = BurstDriver(port, MODEL, BENCH_RANDOM_SEED)
 
     def execute(self) -> dict:
         print("=" * 70)
@@ -406,16 +517,22 @@ class BenchmarkRun:
             self.run_dir / "vllm.log",
             shm_engine_id=self.shm_engine_id if config_path is not None else None,
         ) as server:
-            print("  [4/5] Running guidellm benchmark...")
-            guidellm_result = self.guidellm.run(
-                self.spec, self.run_dir / "guidellm.log"
-            )
+            if isinstance(self.spec, BurstScenario):
+                print("  [4/5] Running load burst...")
+                load_result = self.burst_driver.run(
+                    self.spec, self.run_dir / "burst.log"
+                )
+            else:
+                print("  [4/5] Running guidellm benchmark...")
+                load_result = self.guidellm.run(
+                    self.spec, self.run_dir / "guidellm.log"
+                )
             server.assert_running()
             result = {
                 "name": self.spec.name,
                 "spec": asdict(self.spec),
                 "status": "ok",
-                **guidellm_result,
+                **load_result,
             }
         return result
 
@@ -460,7 +577,7 @@ class BenchmarkSession:
     def __init__(
         self,
         mode: str,
-        specs: list[Scenario],
+        specs: list[Scenario | BurstScenario],
         port: int,
         max_seconds: int,
         fs_options: FsOptions | None = None,
@@ -501,6 +618,11 @@ class BenchmarkSession:
             print(f"{spec.name}: {result['status']}")
             for m in METRICS:
                 print(f"  {m}: {result.get(m, 'n/a')}")
+            for rep in result.get("repeats", []):
+                print(
+                    f"  ttft by request (ms): {[round(t) for t in rep['ttft_ms']]}"
+                    f"  fs read bytes: {rep['fs_read_bytes']}"
+                )
         print(f"\nAll runs complete. Results in {self.session_dir}/")
         return self.results
 
@@ -538,8 +660,8 @@ def compare(session_a: Path, session_b: Path) -> None:
                 print(f"{name:<60} {metric:<30} {va:>12} {vb:>12}  ({delta:+.1f}%)")
 
 
-def preflight(port: int) -> None:
-    if shutil.which("guidellm") is None:
+def preflight(port: int, need_guidellm: bool = True) -> None:
+    if need_guidellm and shutil.which("guidellm") is None:
         raise RuntimeError("guidellm not found on PATH (pip install guidellm)")
 
     if shutil.which("vllm") is None:
@@ -663,6 +785,45 @@ def build_parser() -> argparse.ArgumentParser:
         "--phase", choices=sorted(PHASES), help="prefill or mixed (default: prefill)"
     )
 
+    burst = subparsers.add_parser(
+        "burst", help="run one FS-tier load burst built from explicit args"
+    )
+    burst.add_argument(
+        "--prompt-tokens",
+        type=int,
+        nargs="+",
+        required=True,
+        metavar="N",
+        help="one prompt length per request, in submission order",
+    )
+    burst.add_argument(
+        "--offload-block-size",
+        type=int,
+        default=64,
+        help="KV block_size (tokens) written to the FS tier (default: %(default)s)",
+    )
+    burst.add_argument(
+        "--repeats", type=int, default=3, help="bursts per run (default: %(default)s)"
+    )
+    burst.add_argument(
+        "--stagger-ms",
+        type=int,
+        default=20,
+        help="gap between consecutive submissions (default: %(default)s)",
+    )
+    burst.add_argument("--cpu-gib", type=float, help="CPU tier budget in GiB")
+    burst.add_argument("--gpu-gib", type=float, help="GPU KV cache size in GiB")
+    burst.add_argument(
+        "--cpu-requests",
+        type=int,
+        help="CPU tier capacity in longest prompts (default: burst size + 2)",
+    )
+    burst.add_argument(
+        "--gpu-requests",
+        type=int,
+        help="GPU tier capacity in longest prompts (default: burst size + 2)",
+    )
+
     subparsers.add_parser("list", help="list scenarios")
 
     compare_parser = subparsers.add_parser("compare", help="compare two session dirs")
@@ -694,7 +855,28 @@ def _main() -> None:
 
     fs_options = parse_fs_options(parser, args)
 
-    if args.command == "run":
+    specs: list[Scenario | BurstScenario]
+    if args.command == "burst":
+        n = len(args.prompt_tokens)
+
+        def capacity(requests: int | None, gib_value: float | None) -> Capacity:
+            if requests is None and gib_value is None:
+                return Capacity(requests=n + 2)
+            return Capacity(requests, gib(gib_value) if gib_value is not None else None)
+
+        specs = [
+            BurstScenario(
+                "adhoc-burst",
+                "ad-hoc load burst",
+                prompt_tokens=args.prompt_tokens,
+                offload_block_size=args.offload_block_size,
+                cpu=capacity(args.cpu_requests, args.cpu_gib),
+                gpu=capacity(args.gpu_requests, args.gpu_gib),
+                repeats=args.repeats,
+                stagger_ms=args.stagger_ms,
+            )
+        ]
+    elif args.command == "run":
         specs = [
             Scenario(
                 "adhoc",
@@ -729,7 +911,10 @@ def _main() -> None:
         spec.describe()
 
     try:
-        preflight(args.port)
+        preflight(
+            args.port,
+            need_guidellm=any(isinstance(spec, Scenario) for spec in specs),
+        )
     except (RuntimeError, subprocess.CalledProcessError) as e:
         sys.exit(f"Preflight failed: {e}")
 
