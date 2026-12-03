@@ -19,10 +19,19 @@ from vllm.config.expert_load import (
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
     _record_expert_load,
+    copy_expert_load_trace_window,
+    finish_expert_load_iteration,
     owned_token_span,
 )
 from vllm.platforms import current_platform
-from vllm.v1.worker.expert_load_stats import ExpertLoadReporter, ExpertLoadStats
+from vllm.v1.worker.expert_load_stats import (
+    ExpertLoadReporter,
+    ExpertLoadStats,
+    _advance_trace_window,
+    _make_report_plan,
+    _requires_sample,
+    _trace_window_steps,
+)
 
 
 @pytest.mark.parametrize(
@@ -223,49 +232,78 @@ def test_activation_discards_warmup_counts_and_summary(monkeypatch):
     assert stats.num_valid_tokens.item() == 0
 
 
-@pytest.mark.parametrize("trace,expected", [(False, []), (True, list(range(1, 9)))])
-def test_trace_sampling_does_not_skip_summary_steps(monkeypatch, trace, expected):
-    import vllm.v1.worker.expert_load_stats as stats_module
+def test_summary_only_skips_steps_without_a_report():
+    config = ExpertLoadStatsConfig(enabled=True, log_interval=100)
+    assert not _requires_sample(1, config, recording_enabled=False)
+    assert _requires_sample(1, config, recording_enabled=True)
+    assert _requires_sample(100, config, recording_enabled=False)
 
-    stats: Any = object.__new__(ExpertLoadStats)
-    stats.config = ExpertLoadStatsConfig(
-        enabled=True,
-        trace_output_dir="unused" if trace else None,
-        window_size=64,
-        log_interval=100,
+
+def test_trace_report_windows_overlap_and_clip_to_first_step():
+    assert _trace_window_steps(3, 4) == [1, 2, 3]
+    assert _trace_window_steps(6, 4) == [3, 4, 5, 6]
+
+
+def test_writer_backpressure_drops_trace_detail_but_keeps_summary_plan():
+    config = ExpertLoadStatsConfig(
+        enabled=True, log_interval=10, window_size=4, trace_output_dir="unused"
     )
-    stats.iteration, stats.dropped = 0, 0
-    stats.counts = torch.zeros((1, 3), dtype=torch.int64)
-    stats.summary = torch.zeros_like(stats.counts)
-    stats.num_valid_tokens = torch.tensor(1)
-    stats.current = SimpleNamespace(device=torch.empty((65, 1, 3)), iterations=[])
-    stats._flush = Mock()
-    finish = Mock()
-    monkeypatch.setattr(stats_module, "finish_expert_load_iteration", {(1,): finish})
-    for _ in range(8):
-        stats.end()
-    assert stats.current.iterations == expected
-    assert finish.call_count == 8
-    assert stats.dropped == 0
+    plan = _make_report_plan(10, config, trace_slot_available=False)
+    assert plan is not None
+    assert plan.report_summary
+    assert plan.trace_steps == (7, 8, 9, 10)
+    assert plan.drop_trace
 
 
-def test_full_export_queue_drops_trace_only(monkeypatch):
-    import vllm.v1.worker.expert_load_stats as stats_module
+def test_overlapping_backpressure_counts_only_irrecoverable_trace_rows():
+    config = ExpertLoadStatsConfig(
+        enabled=True, log_interval=2, window_size=3, trace_output_dir="unused"
+    )
+    pending_steps: set[int] = set()
+    missed = _make_report_plan(2, config, trace_slot_available=False)
+    assert missed is not None
+    assert _advance_trace_window(pending_steps, missed) == 0
+    assert pending_steps == {1, 2}
 
-    stats: Any = object.__new__(ExpertLoadStats)
-    stats.config = ExpertLoadStatsConfig(enabled=True, trace_output_dir="unused")
-    stats.iteration, stats.dropped = 0, 0
-    stats.counts = torch.zeros((1, 3), dtype=torch.int64)
-    stats.summary = torch.zeros_like(stats.counts)
-    stats.num_valid_tokens = torch.tensor(1)
-    stats.current = None
-    finish = Mock()
-    monkeypatch.setattr(stats_module, "finish_expert_load_iteration", {(1,): finish})
-    stats.end()
-    assert stats.dropped == 1
-    finish.assert_called_once()
-    assert finish.call_args.args[1] is stats.summary
-    assert finish.call_args.args[2] is None
+    recovered = _make_report_plan(4, config, trace_slot_available=True)
+    assert recovered is not None
+    assert _advance_trace_window(pending_steps, recovered) == 1
+    assert pending_steps == set()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_gpu_trace_window_copy_restores_chronological_order():
+
+    history = torch.tensor(
+        [[[10, 11]], [[20, 21]], [[30, 31]], [[40, 41]]],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    output = torch.empty((4, 1, 2), dtype=torch.int64, device="cuda")
+    copy_expert_load_trace_window[(1,)](history, output, 4, 2, 2, 4, 256)
+    torch.testing.assert_close(
+        output.cpu(), torch.tensor([[[30, 31]], [[40, 41]], [[10, 11]], [[20, 21]]])
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_gpu_finish_promotes_shared_int32_counts_without_clearing_them():
+    counts = torch.tensor([3, 4], dtype=torch.int32, device="cuda")
+    summary = torch.tensor([10, 20], dtype=torch.int64, device="cuda")
+    trace = torch.zeros_like(summary)
+    finish_expert_load_iteration[(1,)](
+        counts,
+        summary,
+        trace,
+        2,
+        True,
+        256,
+        LATEST=True,
+        CLEAR_COUNTS=False,
+    )
+    torch.testing.assert_close(summary.cpu(), torch.tensor([3, 4]))
+    torch.testing.assert_close(trace.cpu(), torch.tensor([3, 4]))
+    torch.testing.assert_close(counts.cpu(), torch.tensor([3, 4], dtype=torch.int32))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
@@ -280,7 +318,7 @@ def test_gpu_histogram_masks_padding_invalid_and_unowned_tokens(
     ids = torch.tensor(
         [[0, 1], [1, -1], [num_experts - 1, 2**32], [1, 0], [2, 2]], device="cuda"
     )
-    counts = torch.zeros(num_experts, dtype=torch.int64, device="cuda")
+    counts = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
     valid = torch.tensor(num_valid, dtype=torch.int32, device="cuda")
     start, end, offset = span
     _record_expert_load[(1,)](
@@ -300,7 +338,7 @@ def test_gpu_histogram_masks_padding_invalid_and_unowned_tokens(
         HAS_MAP=False,
         BLOCK_SIZE=256,
     )
-    expected = torch.zeros(num_experts, dtype=torch.int64)
+    expected = torch.zeros(num_experts, dtype=torch.int32)
     for token, row in enumerate(ids.cpu().tolist()):
         if start <= token < end and token - start + offset < num_valid:
             for expert in row:
@@ -361,7 +399,7 @@ def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
     with torch.cuda.graph(graph):
         layer.record(ids)
     # Capture and warmup had num_valid=0 and must not contribute.
-    for valid in (1, 3):
+    for valid in (1, 3, 2, 4):
         stats.begin(valid)
         graph.replay()
         stats.end()
@@ -371,10 +409,17 @@ def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
         json.loads(line) for line in stats.reporter.path.read_text().splitlines()
     ]
     traces = [r for r in records if "iteration" in r]
-    assert [r["counts"] for r in traces] == [[1, 1, 0] + [0] * 61, [1, 2, 3] + [0] * 61]
+    assert [r["counts"] for r in traces] == [
+        [1, 1, 0] + [0] * 61,
+        [1, 2, 3] + [0] * 61,
+        [1, 2, 1] + [0] * 61,
+        [3, 2, 3] + [0] * 61,
+    ]
     summary = [r for r in records if r["event"] == "vllm.expert_load"]
-    assert len(summary) == 1
-    assert summary[0]["counts"] == [1, 2, 3] + [0] * 61
+    assert [r["counts"] for r in summary] == [
+        [1, 2, 3] + [0] * 61,
+        [3, 2, 3] + [0] * 61,
+    ]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")

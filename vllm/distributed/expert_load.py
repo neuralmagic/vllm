@@ -52,7 +52,7 @@ def record_physical_expert_load(
     bins = tl.arange(0, NUM_BINS)
     tl.atomic_add(
         counts + bins,
-        histogram.to(tl.int64),
+        histogram.to(counts.dtype.element_ty),
         mask=(bins < NUM_EXPERTS) & (histogram != 0),
         sem="relaxed",
     )
@@ -115,15 +115,37 @@ def finish_expert_load_iteration(
     TRACE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     LATEST: tl.constexpr = False,
+    CLEAR_COUNTS: tl.constexpr = True,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < SIZE
     values = tl.load(counts + offsets, mask=mask, other=0)
     old = tl.load(summary + offsets, mask=mask, other=0)
+    values = values.to(summary.dtype.element_ty)
     tl.store(summary + offsets, values if LATEST else old + values, mask=mask)
     if TRACE:
-        tl.store(trace + offsets, values, mask=mask)
-    tl.store(counts + offsets, 0, mask=mask)
+        tl.store(trace + offsets, values.to(trace.dtype.element_ty), mask=mask)
+    if CLEAR_COUNTS:
+        tl.store(counts + offsets, 0, mask=mask)
+
+
+@triton.jit
+def copy_expert_load_trace_window(
+    history,
+    trace,
+    num_steps,
+    start_row,
+    NUM_VALUES: tl.constexpr,
+    WINDOW_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_steps * NUM_VALUES
+    rows = offsets // NUM_VALUES
+    values = offsets % NUM_VALUES
+    source_rows = (start_row + rows) % WINDOW_SIZE
+    counts = tl.load(history + source_rows * NUM_VALUES + values, mask=mask, other=0)
+    tl.store(trace + offsets, counts, mask=mask)
 
 
 def owned_token_span(

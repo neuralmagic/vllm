@@ -229,10 +229,13 @@ def test_expert_load_binding_preserves_placement_and_capture(
     module.router.capture_fn = Mock()
     capture = module.router.capture_fn
     mapping = torch.tensor([2, 0, 3, 1])
+    expert_load_buffer = torch.zeros(1, 4, dtype=torch.int32)
     module.router.eplb_state = (
         SimpleNamespace(
             logical_to_physical_map=mapping,
-            expert_load_view=torch.zeros(4, dtype=torch.int32),
+            expert_load_buffer=expert_load_buffer,
+            moe_layer_idx=0,
+            expert_load_view=expert_load_buffer[0],
         )
         if enable_eplb
         else None
@@ -243,9 +246,21 @@ def test_expert_load_binding_preserves_placement_and_capture(
     monkeypatch.setattr(ExpertLoadStats, "validate", lambda _: None)
 
     def cpu_init(
-        self, config, layers, num_experts, ranks, device, expert_counts, shared_counts
+        self,
+        config,
+        layers,
+        num_experts,
+        ranks,
+        device,
+        expert_counts,
+        shared_counts,
+        shared_load_buffer=None,
     ):
-        self.counts = torch.zeros(len(layers), num_experts, dtype=torch.int64)
+        self.counts = (
+            shared_load_buffer
+            if shared_load_buffer is not None
+            else torch.zeros(len(layers), num_experts, dtype=torch.int64)
+        )
         self.num_valid_tokens = torch.tensor(0, dtype=torch.int32)
         self.shared_counts = shared_counts
 
@@ -275,6 +290,7 @@ def test_expert_load_binding_preserves_placement_and_capture(
             assert module.router.expert_load_stats is None
             assert module.router.eplb_state is not None
             assert stats.shared_counts[0] is module.router.eplb_state.expert_load_view
+            assert stats.counts is module.router.eplb_state.expert_load_buffer
         else:
             assert module.router.expert_load_stats is not None
             assert (

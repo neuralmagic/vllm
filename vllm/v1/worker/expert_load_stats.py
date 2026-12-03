@@ -23,6 +23,7 @@ from vllm.config.expert_load import (
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
+    copy_expert_load_trace_window,
     finish_expert_load_iteration,
 )
 from vllm.logger import init_logger
@@ -30,6 +31,54 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 
 logger = init_logger(__name__)
+
+
+def _trace_window_steps(step: int, window_size: int) -> list[int]:
+    return list(range(max(1, step - window_size + 1), step + 1))
+
+
+@dataclass(frozen=True)
+class _ExpertLoadReportPlan:
+    report_summary: bool
+    trace_steps: tuple[int, ...]
+    drop_trace: bool
+
+
+def _make_report_plan(
+    step: int, config: ExpertLoadStatsConfig, trace_slot_available: bool
+) -> _ExpertLoadReportPlan | None:
+    if step % config.log_interval:
+        return None
+    trace_steps = tuple(
+        _trace_window_steps(step, config.window_size) if config.trace_output_dir else ()
+    )
+    return _ExpertLoadReportPlan(
+        report_summary=True,
+        trace_steps=trace_steps,
+        drop_trace=bool(trace_steps) and not trace_slot_available,
+    )
+
+
+def _advance_trace_window(pending_steps: set[int], plan: _ExpertLoadReportPlan) -> int:
+    if not plan.trace_steps:
+        return 0
+    expired = {step for step in pending_steps if step < plan.trace_steps[0]}
+    pending_steps.difference_update(expired)
+    if plan.drop_trace:
+        pending_steps.update(plan.trace_steps)
+    else:
+        pending_steps.difference_update(plan.trace_steps)
+    return len(expired)
+
+
+def _step_is_eligible(step: int, config: ExpertLoadStatsConfig) -> bool:
+    return config.trace_output_dir is not None or step % config.log_interval == 0
+
+
+def _requires_sample(
+    step: int, config: ExpertLoadStatsConfig, recording_enabled: bool
+) -> bool:
+    return recording_enabled or _step_is_eligible(step, config)
 
 
 class ExpertLoadReporter:
@@ -150,12 +199,10 @@ class _ExportSlot:
 
 
 class ExpertLoadStats:
-    """Persistent target counters with two bounded asynchronous export slots.
+    """Persistent target counters with rolling history and async export slots.
 
-    Graphs only reference `counts` and `num_valid_tokens`, never export slots.
-    The inference stream snapshots into an owned slot; the copy stream waits
-    on its ready event. A slot is reusable only after both D2H and writing end.
-    Slow writers drop trace samples, not summary counts or inference steps.
+    Graphs only reference `counts` and `num_valid_tokens`. Trace windows use
+    a rolling device buffer; report snapshots are copied asynchronously.
     """
 
     @classmethod
@@ -264,6 +311,49 @@ class ExpertLoadStats:
             )
             for module in modules
         ]
+        shared_load_buffer = None
+        if any(shared is not None for shared in shared_counts):
+            layer_states = [module.router.eplb_state for module in modules]
+            shared_buffers = [
+                getattr(layer_state, "expert_load_buffer", None)
+                for layer_state in layer_states
+            ]
+            layer_indices = [
+                getattr(layer_state, "moe_layer_idx", None)
+                for layer_state in layer_states
+            ]
+            valid_layer_indices = [
+                index for index in layer_indices if isinstance(index, int)
+            ]
+            shared_load_buffer = shared_buffers[0]
+            if (
+                any(shared is None for shared in shared_counts)
+                or shared_load_buffer is None
+                or any(buffer is not shared_load_buffer for buffer in shared_buffers)
+                or len(valid_layer_indices) != len(modules)
+                or sorted(valid_layer_indices) != list(range(len(modules)))
+                or shared_load_buffer.ndim != 2
+                or shared_load_buffer.dtype not in (torch.int32, torch.int64)
+                or shared_load_buffer.shape[0] != len(modules)
+                or any(
+                    shared is None
+                    or shared.numel() > shared_load_buffer.shape[1]
+                    or shared.data_ptr() != shared_load_buffer[index].data_ptr()
+                    for shared, index in zip(shared_counts, valid_layer_indices)
+                )
+            ):
+                raise ValueError(
+                    "Expert-load stats require one shared EPLB load buffer "
+                    "covering every target MoE layer"
+                )
+            ordered = sorted(
+                zip(valid_layer_indices, modules, shared_counts),
+                key=lambda item: item[0],
+            )
+            modules = [module for _, module, _ in ordered]
+            shared_counts = [shared for _, _, shared in ordered]
+            layers = [module.layer_id for module in modules]
+
         physical_maps = []
         for module, shared in zip(modules, shared_counts):
             routed_experts = getattr(module, "routed_experts", None)
@@ -342,6 +432,7 @@ class ExpertLoadStats:
             device,
             expert_counts,
             shared_counts,
+            shared_load_buffer,
         )
         for index, module in enumerate(modules):
             assert isinstance(module.router, BaseRouter)
@@ -405,6 +496,7 @@ class ExpertLoadStats:
         device: torch.device,
         expert_counts: list[int] | None = None,
         shared_counts: list[torch.Tensor | None] | None = None,
+        shared_load_buffer: torch.Tensor | None = None,
     ):
         self.config = config
         self.device = device
@@ -414,18 +506,29 @@ class ExpertLoadStats:
         self.step_dummy = False
         self.iteration = 0
         self.dropped = 0
+        self.pending_trace_steps: set[int] = set()
         shape = (len(layers), num_experts)
-        self.counts = torch.zeros(shape, dtype=torch.int64, device=device)
-        self.summary = torch.zeros_like(self.counts)
+        self.shared_load_buffer = shared_load_buffer
+        self.counts = (
+            shared_load_buffer
+            if shared_load_buffer is not None
+            else torch.zeros(shape, dtype=torch.int64, device=device)
+        )
+        self.summary = torch.zeros(shape, dtype=torch.int64, device=device)
         self.shared_counts = shared_counts or [None] * len(layers)
         self.num_valid_tokens = torch.zeros((), dtype=torch.int32, device=device)
         self.record_enabled = torch.zeros((), dtype=torch.bool, device=device)
+        self.trace_history = (
+            torch.zeros((config.window_size, *shape), dtype=torch.int64, device=device)
+            if config.trace_output_dir
+            else None
+        )
         capacity = config.window_size if config.trace_output_dir else 0
         self.slots = [
             _ExportSlot(
-                torch.empty((capacity + 1, *shape), dtype=torch.int64, device=device),
+                torch.empty((capacity, *shape), dtype=torch.int64, device=device),
                 torch.empty(
-                    (capacity + 1, *shape),
+                    (capacity, *shape),
                     dtype=torch.int64,
                     device="cpu",
                     pin_memory=True,
@@ -451,6 +554,7 @@ class ExpertLoadStats:
             len(layers),
             self.counts.nbytes
             + self.summary.nbytes
+            + (self.trace_history.nbytes if self.trace_history is not None else 0)
             + sum(slot.device.nbytes for slot in self.slots),
             sum(slot.host.nbytes for slot in self.slots),
         )
@@ -481,12 +585,15 @@ class ExpertLoadStats:
             return
         self.begin(num_tokens)
         step = self.iteration + 1
-        self._set_recording(
-            self.config.trace_output_dir is not None
-            or step % self.config.log_interval == 0
-        )
+        self._set_recording(self._step_is_eligible(step))
         self.step_pending = True
         self.step_dummy = is_dummy
+
+    def _step_is_eligible(self, step: int) -> bool:
+        return _step_is_eligible(step, self.config)
+
+    def _needs_sample(self, step: int) -> bool:
+        return _requires_sample(step, self.config, self.recording_enabled)
 
     def set_valid_tokens(self, num_tokens: int) -> None:
         if self.step_pending:
@@ -494,17 +601,20 @@ class ExpertLoadStats:
 
     def finish_step(self, *, clear_shared: bool = False) -> None:
         if self.step_pending:
-            if not self.step_dummy:
+            needs_sample = self._needs_sample(self.iteration + 1)
+            if self.shared_load_buffer is None and not self.step_dummy and needs_sample:
                 for index, shared in enumerate(self.shared_counts):
                     if shared is not None:
                         self.counts[index, : shared.numel()].copy_(shared)
-            if clear_shared:
+            elif self.shared_load_buffer is not None and self.step_dummy:
+                self.shared_load_buffer.zero_()
+            if clear_shared and self.shared_load_buffer is None:
                 for shared in self.shared_counts:
                     if shared is not None:
                         shared.zero_()
             self.step_pending = False
             self.step_dummy = False
-            self.end()
+            self.end(clear_shared=clear_shared)
 
     def abort_step(self) -> None:
         if not self.step_pending:
@@ -525,7 +635,9 @@ class ExpertLoadStats:
         self.summary.zero_()
         destinations = [None]
         if self.config.trace_output_dir:
-            destinations.append(self.slots[0].device[1])
+            assert self.trace_history is not None
+            self.trace_history.zero_()
+            destinations.append(self.trace_history[0])
         for destination in destinations:
             finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
                 self.counts,
@@ -536,68 +648,145 @@ class ExpertLoadStats:
                 256,
                 LATEST=self.config.trace_output_dir is not None,
             )
+        if self.trace_history is not None:
+            copy_expert_load_trace_window[(triton.cdiv(self.counts.numel(), 256),)](
+                self.trace_history,
+                self.slots[0].device[0],
+                1,
+                0,
+                self.counts.numel(),
+                self.config.window_size,
+                256,
+            )
 
-    def end(self) -> None:
-        self.num_valid_tokens.zero_()
+    def end(self, *, clear_shared: bool = False) -> None:
         self.iteration += 1
-        report = self.iteration % self.config.log_interval == 0
+        step = self.iteration
+        report = step % self.config.log_interval == 0
         trace = self.config.trace_output_dir is not None
-        destination = None
+        if not self._needs_sample(step):
+            if clear_shared:
+                if self.shared_load_buffer is not None:
+                    self.shared_load_buffer.zero_()
+                else:
+                    self.counts.zero_()
+                    for shared in self.shared_counts:
+                        if shared is not None:
+                            shared.zero_()
+            return
+
+        trace_destination = None
         if trace:
-            if (
-                self.current is None
-                or len(self.current.iterations) == self.config.window_size
-            ):
-                self.dropped += 1
-            else:
-                self.current.iterations.append(self.iteration)
-                destination = self.current.device[len(self.current.iterations)]
+            assert self.trace_history is not None
+            trace_destination = self.trace_history[(step - 1) % self.config.window_size]
         finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
             self.counts,
             self.summary,
-            destination,
+            trace_destination,
             self.counts.numel(),
-            destination is not None,
+            trace,
             256,
-            LATEST=trace or report,
+            LATEST=report or trace,
+            CLEAR_COUNTS=self.shared_load_buffer is None or clear_shared,
         )
-        trace_full = (
-            self.current is not None
-            and self.config.trace_output_dir is not None
-            and len(self.current.iterations) == self.config.window_size
-        )
-        if self.current is not None and (report or trace_full):
-            self._flush(report)
+        self.num_valid_tokens.zero_()
 
-    def _flush(self, report_summary: bool) -> None:
+        if report:
+            if trace:
+                self._acquire()
+            plan = _make_report_plan(
+                step, self.config, trace_slot_available=self.current is not None
+            )
+            assert plan is not None
+            self.dropped += _advance_trace_window(self.pending_trace_steps, plan)
+            if plan.trace_steps and not plan.drop_trace:
+                slot = self.current
+                assert slot is not None
+                slot.iterations = list(plan.trace_steps)
+                assert self.trace_history is not None
+                start_row = (plan.trace_steps[0] - 1) % self.config.window_size
+                num_values = self.counts.numel()
+                copy_expert_load_trace_window[
+                    (triton.cdiv(len(plan.trace_steps) * num_values, 256),)
+                ](
+                    self.trace_history,
+                    slot.device,
+                    len(plan.trace_steps),
+                    start_row,
+                    num_values,
+                    self.config.window_size,
+                    256,
+                )
+            dropped = self.dropped
+            if plan.report_summary:
+                self._queue_summary(step, dropped)
+            if plan.trace_steps and not plan.drop_trace:
+                self._flush(step)
+            self.dropped = 0
+
+    def _queue_summary(self, step_end: int, dropped: int) -> None:
+        snapshot = torch.empty_like(self.summary)
+        snapshot.copy_(self.summary)
+        self.summary.zero_()
+        host = torch.empty(
+            self.summary.shape,
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=True,
+        )
+        ready = torch.cuda.Event()
+        ready.record()
+        copied = torch.cuda.Event()
+        with torch.cuda.stream(self.copy_stream):
+            self.copy_stream.wait_event(ready)
+            host.copy_(snapshot, non_blocking=True)
+            copied.record()
+        self.executor.submit(
+            self._write_summary, host, snapshot, copied, step_end, dropped
+        )
+
+    def _write_summary(
+        self,
+        host: torch.Tensor,
+        snapshot: torch.Tensor,
+        copied: torch.cuda.Event,
+        step_end: int,
+        dropped: int,
+    ) -> None:
+        copied.synchronize()
+        del snapshot
+        records = self.reporter.consume(
+            host.numpy(),
+            np.empty((0, *host.shape), dtype=np.int64),
+            [],
+            step_end,
+            dropped,
+            True,
+        )
+        self.reporter.write(records)
+
+    def _flush(self, step_end: int) -> None:
         slot = self.current
         assert slot is not None
-        slot.device[0].copy_(self.summary)
-        self.summary.zero_()
         slot.ready.record()
-        size = len(slot.iterations) + 1
+        size = len(slot.iterations)
         with torch.cuda.stream(self.copy_stream):
             self.copy_stream.wait_event(slot.ready)
             slot.host[:size].copy_(slot.device[:size], non_blocking=True)
             slot.copied.record()
-        slot.future = self.executor.submit(
-            self._write_slot, slot, self.iteration, self.dropped, report_summary
-        )
-        self.dropped = 0
+        slot.future = self.executor.submit(self._write_slot, slot, step_end)
         self.current = None
 
-    def _write_slot(
-        self, slot: _ExportSlot, step_end: int, dropped: int, report_summary: bool
-    ) -> None:
+    def _write_slot(self, slot: _ExportSlot, step_end: int) -> None:
         # Only the reporter thread waits. The inference thread never does.
         slot.copied.synchronize()
         records = self.reporter.consume(
-            slot.host[0].numpy(),
-            slot.host[1 : len(slot.iterations) + 1].numpy(),
+            np.empty((0, *slot.host.shape[1:]), dtype=np.int64),
+            slot.host[: len(slot.iterations)].numpy(),
             slot.iterations,
             step_end,
-            dropped,
-            report_summary,
+            0,
+            False,
         )
         self.reporter.write(records)
 
@@ -616,7 +805,7 @@ class ExpertLoadStats:
             self.counts.zero_()
             self._set_recording(False)
             raise
-        self.end()
+        self.end(clear_shared=self.shared_load_buffer is not None)
         self._set_recording(False)
 
     @torch.inference_mode()
@@ -631,7 +820,7 @@ class ExpertLoadStats:
                     slot.future.result()
             self._acquire()
             if self.current is not None and self.current.iterations:
-                self._flush(False)
+                self._flush(self.iteration)
             for slot in self.slots:
                 if slot.future is not None:
                     slot.future.result()

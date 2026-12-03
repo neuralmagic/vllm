@@ -20,6 +20,7 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
+    _allocate_expert_load_buffers,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
@@ -101,6 +102,46 @@ def _make_model_state(
         eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
+    )
+
+
+def test_shared_load_storage_preserves_active_width_allocation_size():
+    num_layers, num_physical_experts, window_size = 3, 7, 11
+    storage, load_pass, load_window = _allocate_expert_load_buffers(
+        num_layers,
+        num_physical_experts,
+        num_physical_experts,
+        window_size,
+        torch.device("cpu"),
+        elastic_ep=False,
+    )
+
+    assert storage is not None
+    expected_numel = num_layers * num_physical_experts * (window_size + 1)
+    assert storage.dtype == torch.int32
+    assert storage.numel() == expected_numel
+    assert load_pass.shape == (num_layers, num_physical_experts)
+    assert load_window.shape == (window_size, num_layers, num_physical_experts)
+    assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+    assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+def test_elastic_eplb_history_uses_active_width():
+    num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
+    storage, load_pass, load_window = _allocate_expert_load_buffers(
+        num_layers,
+        num_physical_experts,
+        capacity,
+        window_size,
+        torch.device("cpu"),
+        elastic_ep=True,
+    )
+
+    assert storage is None
+    assert load_pass.shape == (num_layers, capacity)
+    assert load_window.shape == (window_size, num_layers, num_physical_experts)
+    assert load_pass.numel() + load_window.numel() == num_layers * (
+        capacity + window_size * num_physical_experts
     )
 
 
