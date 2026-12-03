@@ -1085,6 +1085,9 @@ class Worker(WorkerBase):
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
             # One-off autotuning is excluded by kernel_warmup.
             torch.accelerator.reset_peak_memory_stats(self.device)
+        expert_load_stats = getattr(self.model_runner, "expert_load_stats", None)
+        if expert_load_stats is not None:
+            expert_load_stats.active = False
         warmup_sizes: list[int] = []
 
         if (
@@ -1279,6 +1282,9 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+        if expert_load_stats is not None:
+            expert_load_stats.warmup()
+            expert_load_stats.active = True
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

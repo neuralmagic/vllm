@@ -9,6 +9,7 @@ import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CompilationConfig, CompilationMode
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
@@ -86,6 +87,7 @@ def _make_runner(**overrides: Any) -> Any:
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        expert_load_stats_config=ExpertLoadStatsConfig(),
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
@@ -155,6 +157,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     assert runner.eplb_state is not None
     assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
     assert runner.eplb_state.async_started is True
+    assert runner.expert_load_stats is None
 
 
 def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
@@ -183,6 +186,7 @@ def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     # A scaling-up worker registers so it can join the EPLB communicator.
     assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
     assert runner.eplb_state.async_started is False
+    assert runner.expert_load_stats is None
 
 
 def test_v2_setup_eplb_from_mapping_updates_state_in_place():
