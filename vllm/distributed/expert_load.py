@@ -9,31 +9,46 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def record_logical_expert_load(
+def record_physical_expert_load(
     expert_ids,
     token_ids,
     mask,
     counts,
     num_valid_tokens,
+    global_to_physical,
     START,
     END,
     TOKEN_OFFSET,
+    HAS_MAP: tl.constexpr,
+    NUM_LOGICAL_EXPERTS: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     NUM_BINS: tl.constexpr,
 ):
     num_valid = tl.load(num_valid_tokens)
-    valid = (
+    if NUM_LOGICAL_EXPERTS >= 0:
+        logical_id_valid = expert_ids < NUM_LOGICAL_EXPERTS
+    else:
+        logical_id_valid = expert_ids < NUM_EXPERTS
+    logical_valid = (
         mask
         & (token_ids >= START)
         & (token_ids < END)
         & (token_ids - START + TOKEN_OFFSET < num_valid)
         & (expert_ids >= 0)
-        & (expert_ids < NUM_EXPERTS)
+        & logical_id_valid
     )
+    if HAS_MAP:
+        safe_ids = tl.where(logical_valid, expert_ids, 0).to(tl.int32)
+        physical_ids = tl.load(
+            global_to_physical + safe_ids, mask=logical_valid, other=-1
+        )
+    else:
+        physical_ids = expert_ids
+    valid = logical_valid & (physical_ids >= 0) & (physical_ids < NUM_EXPERTS)
     # Aggregate within the CTA before atomics, especially for skewed decode.
     # Triton 3.7.1 can wrap out-of-range inputs into valid bins: exclude lanes
     # with an explicit mask, not an out-of-range sentinel value.
-    histogram = tl.histogram(expert_ids.to(tl.int32), NUM_BINS, mask=valid)
+    histogram = tl.histogram(physical_ids.to(tl.int32), NUM_BINS, mask=valid)
     bins = tl.arange(0, NUM_BINS)
     tl.atomic_add(
         counts + bins,
@@ -48,6 +63,7 @@ def _record_expert_load(
     ids,
     counts,
     num_valid_tokens,
+    global_to_physical,
     NUM_TOKENS,
     TOP_K: tl.constexpr,
     STRIDE_TOKEN: tl.constexpr,
@@ -57,25 +73,34 @@ def _record_expert_load(
     TOKEN_OFFSET,
     NUM_EXPERTS: tl.constexpr,
     NUM_BINS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    HAS_MAP: tl.constexpr = False,
+    NUM_LOGICAL_EXPERTS: tl.constexpr = -1,
+    BLOCK_SIZE: tl.constexpr = 256,
+    record_enabled=None,
+    HAS_GATE: tl.constexpr = False,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     tokens = offsets // TOP_K
     mask = tokens < NUM_TOKENS
+    if HAS_GATE:
+        mask = mask & tl.load(record_enabled)
     experts = tl.load(
         ids + tokens * STRIDE_TOKEN + (offsets % TOP_K) * STRIDE_EXPERT,
         mask=mask,
         other=-1,
     )
-    record_logical_expert_load(
+    record_physical_expert_load(
         experts,
         tokens,
         mask,
         counts,
         num_valid_tokens,
+        global_to_physical,
         START,
         END,
         TOKEN_OFFSET,
+        HAS_MAP,
+        NUM_LOGICAL_EXPERTS,
         NUM_EXPERTS,
         NUM_BINS,
     )
@@ -89,12 +114,13 @@ def finish_expert_load_iteration(
     SIZE: tl.constexpr,
     TRACE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    LATEST: tl.constexpr = False,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < SIZE
     values = tl.load(counts + offsets, mask=mask, other=0)
     old = tl.load(summary + offsets, mask=mask, other=0)
-    tl.store(summary + offsets, old + values, mask=mask)
+    tl.store(summary + offsets, values if LATEST else old + values, mask=mask)
     if TRACE:
         tl.store(trace + offsets, values, mask=mask)
     tl.store(counts + offsets, 0, mask=mask)
@@ -140,6 +166,8 @@ class ExpertLoadLayer:
     tp_rank: int
     sp_size: int
     naive_dispatch: bool
+    global_to_physical: torch.Tensor | None = None
+    record_enabled: torch.Tensor | None = None
 
     def token_span(self, topk_ids: torch.Tensor) -> tuple[int, int, int]:
         from vllm.forward_context import get_forward_context
@@ -163,6 +191,7 @@ class ExpertLoadLayer:
             topk_ids,
             self.counts,
             self.num_valid_tokens,
+            self.global_to_physical,
             topk_ids.shape[0],
             topk_ids.shape[1],
             topk_ids.stride(0),
@@ -172,5 +201,13 @@ class ExpertLoadLayer:
             offset,
             self.counts.numel(),
             triton.next_power_of_2(self.counts.numel()),
-            256,
+            HAS_MAP=self.global_to_physical is not None,
+            NUM_LOGICAL_EXPERTS=(
+                self.global_to_physical.numel()
+                if self.global_to_physical is not None
+                else self.counts.numel()
+            ),
+            BLOCK_SIZE=256,
+            record_enabled=self.record_enabled,
+            HAS_GATE=self.record_enabled is not None,
         )

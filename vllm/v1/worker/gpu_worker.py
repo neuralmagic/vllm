@@ -1561,9 +1561,14 @@ class Worker(WorkerBase):
             )
 
         with self.annotate_profile(scheduler_output):
-            output = self.model_runner.execute_model(
-                scheduler_output, intermediate_tensors
-            )
+            try:
+                output = self.model_runner.execute_model(
+                    scheduler_output, intermediate_tensors
+                )
+            except BaseException:
+                if self.model_runner.expert_load_stats is not None:
+                    self.model_runner.expert_load_stats.abort_step()
+                raise
             if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()
             if isinstance(
@@ -1678,6 +1683,7 @@ class Worker(WorkerBase):
             self.model_runner.decode_query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
+            stats_scheduler_step=True,
             num_active_loras=0,
         )
 

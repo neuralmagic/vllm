@@ -10,6 +10,10 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ModelConfig
+from vllm.config.expert_load import (
+    ExpertLoadStatsConfig,
+    resolve_expert_load_stats_mode,
+)
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
@@ -50,12 +54,27 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
     def decorator(fn: Callable) -> Callable:
         @wraps(fn)
         def wrapper(self: Any, *args, **kwargs) -> Any:
-            if kwargs.get("skip_eplb", False):
-                # The router kernel records load before step() is reached.
-                with self.eplb.suppress():
-                    return fn(self, *args, **kwargs)
+            stats = getattr(self, "expert_load_stats", None)
+            try:
+                if kwargs.get("skip_eplb", False):
+                    # The router kernel records load before step() is reached.
+                    with self.eplb.suppress(
+                        stats_active=(stats is not None and stats.recording_enabled)
+                    ):
+                        result = fn(self, *args, **kwargs)
+                else:
+                    result = fn(self, *args, **kwargs)
+            except BaseException:
+                if stats is not None:
+                    stats.abort_step()
+                raise
 
-            result = fn(self, *args, **kwargs)
+            if stats is not None and (
+                not is_dummy or kwargs.get("stats_scheduler_step")
+            ):
+                stats.finish_step(clear_shared=kwargs.get("skip_eplb", False))
+            if kwargs.get("skip_eplb", False):
+                return result
             is_profile = kwargs.get("is_profile", False) if is_dummy else False
             self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
             return result
@@ -87,15 +106,28 @@ def _remove_all_requests(model_runner: "GPUModelRunner") -> None:
 
 
 class EPLBController:
-    def __init__(self, parallel_config: Any, device: torch.device):
+    def __init__(
+        self,
+        parallel_config: Any,
+        device: torch.device,
+        stats_config: ExpertLoadStatsConfig | None = None,
+    ):
         self.parallel_config = parallel_config
         self.device = device
         self.state: EplbState | None = None
         self.suppressed = False
         self._has_registered_models = False
+        self.stats_owner = False
+        self.legacy_stats = (
+            resolve_expert_load_stats_mode(
+                stats_config, parallel_config.eplb_config.log_balancedness
+            )
+            == "legacy"
+        )
+        self.stats_recording = False
 
     @contextmanager
-    def suppress(self) -> Generator[None]:
+    def suppress(self, *, stats_active: bool = False) -> Generator[None]:
         """Keep warmup forwards from stepping EPLB or recording expert load."""
         should_record = (
             self.state.should_record_tensor if self.state is not None else None
@@ -104,7 +136,7 @@ class EPLBController:
         was_recording = should_record.clone() if should_record is not None else None
         self.suppressed = True
         if should_record is not None:
-            should_record.fill_(False)
+            should_record.fill_(stats_active)
         try:
             yield
         finally:
@@ -119,6 +151,23 @@ class EPLBController:
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
             self.state = EplbState(self.parallel_config, self.device)
+
+    def set_stats_owner(self, enabled: bool) -> None:
+        self.stats_owner = enabled
+        self.stats_recording = False
+        if self.state is not None:
+            self.state._update_layer_should_record(
+                log_stats=self.legacy_stats, stats_record=False
+            )
+
+    def set_stats_recording(self, enabled: bool) -> None:
+        if not self.stats_owner or self.stats_recording == enabled:
+            return
+        self.stats_recording = enabled
+        if self.state is not None:
+            self.state._update_layer_should_record(
+                log_stats=self.legacy_stats, stats_record=enabled
+            )
 
     def maybe_register_speculator(
         self,
@@ -196,8 +245,12 @@ class EPLBController:
         ):
             return
 
-        log_stats = self.parallel_config.eplb_config.log_balancedness
-        self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        self.state.step(
+            is_dummy,
+            is_profile,
+            log_stats=self.legacy_stats,
+            stats_record=self.stats_recording,
+        )
 
     def prepare_forward(
         self,

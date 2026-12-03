@@ -511,10 +511,8 @@ class VllmConfig:
     """
     profiler_config: ProfilerConfig = Field(default_factory=ProfilerConfig)
     """Profiling configuration."""
-    expert_load_stats_config: ExpertLoadStatsConfig = Field(
-        default_factory=ExpertLoadStatsConfig
-    )
-    """Independent, local target-model expert-routing observability."""
+    expert_load_stats_config: ExpertLoadStatsConfig | None = None
+    """Physical expert load reporting; `None` preserves legacy EPLB logging."""
     kv_transfer_config: KVTransferConfig | None = None
     """The configurations for distributed KV cache transfer."""
     kv_events_config: KVEventsConfig | None = None
@@ -603,6 +601,13 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        stats_enabled = (
+            self.expert_load_stats_config.enabled
+            if self.expert_load_stats_config is not None
+            else self.parallel_config.eplb_config.log_balancedness
+        )
+        if stats_enabled:
+            factors["expert_load_stats"] = {"enabled": True}
         if include_version:
             from vllm import __version__
 

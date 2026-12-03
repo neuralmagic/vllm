@@ -9,7 +9,7 @@ import vllm.envs as envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
-    record_logical_expert_load,
+    record_physical_expert_load,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
@@ -79,15 +79,18 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         tl.store(out_ids_ptr + offs, physical_id, mask=mask)
 
         if HAS_STATS:
-            record_logical_expert_load(
-                expert_id.to(tl.int32),
+            record_physical_expert_load(
+                physical_id.to(tl.int32),
                 offs // num_active_experts,
                 mask,
                 stats_counts_ptr,
                 stats_num_valid_ptr,
+                None,
                 STATS_START,
                 STATS_END,
                 STATS_TOKEN_OFFSET,
+                False,
+                STATS_NUM_EXPERTS,
                 STATS_NUM_EXPERTS,
                 STATS_NUM_BINS,
             )

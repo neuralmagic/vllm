@@ -192,32 +192,23 @@ def test_expert_load_monitor_coexists_with_raw_capture():
 
 @pytest.mark.parametrize("enable_eplb", [False, True])
 @pytest.mark.parametrize(
-    "selection,stage,has_moe,tp_rank,sp_size,naive,collect,error",
+    "has_moe,tp_rank,sp_size,naive,collect",
     [
-        (None, (0, 4), True, 0, 1, False, True, None),
-        ([3, 7], (0, 4), True, 0, 1, False, True, None),
-        ([7], (0, 4), True, 0, 1, False, False, None),
-        (None, (4, 8), False, 0, 1, False, False, None),
-        ([3], (4, 8), False, 0, 1, False, False, None),
-        ([1], (0, 4), True, 0, 1, False, False, "not MoE layers"),
-        ([7], (4, 8), False, 0, 1, False, False, "not MoE layers"),
-        ([8], (0, 4), True, 0, 1, False, False, "outside the model"),
-        (None, (0, 4), True, 1, 1, False, False, None),
-        (None, (0, 4), True, 1, 2, True, False, None),
-        (None, (0, 4), True, 1, 2, False, True, None),
+        (True, 0, 1, False, True),
+        (False, 0, 1, False, False),
+        (True, 1, 1, False, False),
+        (True, 1, 2, True, False),
+        (True, 1, 2, False, True),
     ],
 )
 def test_expert_load_binding_preserves_placement_and_capture(
     monkeypatch,
     enable_eplb,
-    selection,
-    stage,
     has_moe,
     tp_rank,
     sp_size,
     naive,
     collect,
-    error,
 ):
     import vllm.model_executor.layers.fused_moe.layer as layer_module
     import vllm.v1.worker.expert_load_stats as stats_module
@@ -239,16 +230,24 @@ def test_expert_load_binding_preserves_placement_and_capture(
     capture = module.router.capture_fn
     mapping = torch.tensor([2, 0, 3, 1])
     module.router.eplb_state = (
-        SimpleNamespace(logical_to_physical_map=mapping) if enable_eplb else None
+        SimpleNamespace(
+            logical_to_physical_map=mapping,
+            expert_load_view=torch.zeros(4, dtype=torch.int32),
+        )
+        if enable_eplb
+        else None
     )
     eplb_state = module.router.eplb_state
     expected_weights = module.weights.clone()
     monkeypatch.setattr(layer_module, "MoERunner", DummyMoE)
     monkeypatch.setattr(ExpertLoadStats, "validate", lambda _: None)
 
-    def cpu_init(self, config, layers, num_experts, ranks, device):
+    def cpu_init(
+        self, config, layers, num_experts, ranks, device, expert_counts, shared_counts
+    ):
         self.counts = torch.zeros(len(layers), num_experts, dtype=torch.int64)
         self.num_valid_tokens = torch.tensor(0, dtype=torch.int32)
+        self.shared_counts = shared_counts
 
     monkeypatch.setattr(ExpertLoadStats, "__init__", cpu_init)
     for name in ("get_tp_group", "get_pp_group", "get_ep_group"):
@@ -259,26 +258,29 @@ def test_expert_load_binding_preserves_placement_and_capture(
         stats_module, "get_tp_group", lambda: SimpleNamespace(rank_in_group=tp_rank)
     )
     config = SimpleNamespace(
-        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True, layers=selection),
-        parallel_config=SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=2),
-        model_config=SimpleNamespace(
-            get_total_num_hidden_layers=lambda: 8,
-            get_layers_start_end_indices=lambda _: stage,
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
+        parallel_config=SimpleNamespace(
+            data_parallel_rank=0,
+            tensor_parallel_size=2,
+            eplb_config=SimpleNamespace(
+                log_balancedness=False, log_balancedness_interval=1
+            ),
         ),
     )
     model = SimpleNamespace(modules=lambda: [module] if has_moe else [])
-    if error:
-        with pytest.raises(ValueError, match=error):
-            ExpertLoadStats.create(config, model, torch.device("cpu"))
-        assert module.router.expert_load_stats is None
-        return
     stats = ExpertLoadStats.create(config, model, torch.device("cpu"))
     if collect:
         assert stats is not None
-        assert module.router.expert_load_stats is not None
-        assert (
-            module.router.expert_load_stats.counts.data_ptr() == stats.counts.data_ptr()
-        )
+        if enable_eplb:
+            assert module.router.expert_load_stats is None
+            assert module.router.eplb_state is not None
+            assert stats.shared_counts[0] is module.router.eplb_state.expert_load_view
+        else:
+            assert module.router.expert_load_stats is not None
+            assert (
+                module.router.expert_load_stats.counts.data_ptr()
+                == stats.counts.data_ptr()
+            )
     else:
         assert stats is None
         assert module.router.expert_load_stats is None

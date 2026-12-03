@@ -20,7 +20,7 @@ import functools
 import gc
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -382,7 +382,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state: ExecuteModelState | None = None
 
         # Expert parallelism load balancer.
-        self.eplb = EPLBController(self.parallel_config, self.device)
+        self.eplb = EPLBController(
+            self.parallel_config,
+            self.device,
+            self.vllm_config.expert_load_stats_config,
+        )
         self.expert_load_stats: ExpertLoadStats | None = None
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
@@ -588,6 +592,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.expert_load_stats = ExpertLoadStats.create(
             self.vllm_config, self.model, self.device
         )
+        self.eplb.set_stats_owner(self.expert_load_stats is not None)
 
         if not self.is_first_pp_rank:
             # For non-first PP ranks, create intermediate tensors sized
@@ -921,6 +926,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        stats_scheduler_step: bool = False,
         num_active_loras: int | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -928,6 +934,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
             )
+        if stats_scheduler_step and self.expert_load_stats is not None:
+            self.expert_load_stats.begin_step(0, is_dummy=True)
+            self.eplb.set_stats_recording(self.expert_load_stats.recording_enabled)
 
         # Create a dummy scheduler output. Standalone AR speculation adds
         # one correction slot per request during prefill. The scheduler
@@ -1877,6 +1886,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        stats = self.expert_load_stats
+        stats_step = stats is not None and not dummy_run and not is_profile
+        if stats is not None and stats_step:
+            stats.begin_step(0)
+            self.eplb.set_stats_recording(stats.recording_enabled)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -1898,6 +1912,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                if stats is not None and stats_step:
+                    stats.finish_step()
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
@@ -1955,6 +1971,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
+            if stats is not None and stats_step:
+                stats.finish_step()
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None
@@ -2175,18 +2193,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb.prepare_forward(
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
+        if stats is not None and stats_step:
+            stats.set_valid_tokens(input_batch.num_tokens)
 
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
 
-        # Run model.
-        stats_context = (
-            self.expert_load_stats.record(0 if dummy_run else input_batch.num_tokens)
-            if self.expert_load_stats is not None
-            else nullcontext()
-        )
+        # The recording gate remains armed until sample_tokens or pool returns.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -2195,8 +2210,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            with stats_context:
-                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2204,21 +2218,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
-            with (
-                stats_context,
-                set_forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=input_batch.num_tokens_after_padding,
-                    cudagraph_runtime_mode=batch_desc.cg_mode,
-                    num_tokens_across_dp=dp_sync_state
-                    and dp_sync_state.num_tokens_across_dp,
-                    batch_descriptor=batch_descriptor,
-                    ubatch_slices=ubatch_slices,
-                    slot_mapping=slot_mappings_by_layer,
-                    skip_compiled=skip_compiled,
-                    is_padding=input_batch.is_padding,
-                ),
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=input_batch.num_tokens_after_padding,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+                num_tokens_across_dp=dp_sync_state
+                and dp_sync_state.num_tokens_across_dp,
+                batch_descriptor=batch_descriptor,
+                ubatch_slices=ubatch_slices,
+                slot_mapping=slot_mappings_by_layer,
+                skip_compiled=skip_compiled,
+                is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

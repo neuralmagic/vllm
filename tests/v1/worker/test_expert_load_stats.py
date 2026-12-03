@@ -12,7 +12,10 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config.expert_load import ExpertLoadStatsConfig
+from vllm.config.expert_load import (
+    ExpertLoadStatsConfig,
+    resolve_expert_load_stats_mode,
+)
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
     _record_expert_load,
@@ -26,15 +29,10 @@ from vllm.v1.worker.expert_load_stats import ExpertLoadReporter, ExpertLoadStats
     "kwargs",
     [
         {"log_interval": 0},
-        {"trace_interval": 0},
-        {"flush_interval": 0},
-        {"flush_interval": 4097},
-        {"trace_max_iterations": 0},
+        {"window_size": 0},
         {"scope": "global"},
-        {"enabled": True, "trace": True},
-        {"layers": []},
-        {"layers": [-1]},
-        {"layers": [1, 1]},
+        {"trace": True},
+        {"layers": [1]},
     ],
 )
 def test_reject_invalid_stats_config(kwargs):
@@ -42,16 +40,19 @@ def test_reject_invalid_stats_config(kwargs):
         ExpertLoadStatsConfig(**kwargs)
 
 
-def test_stats_hash_separates_instrumented_graphs():
-    disabled = ExpertLoadStatsConfig()
-    enabled = ExpertLoadStatsConfig(enabled=True)
-    subset = ExpertLoadStatsConfig(enabled=True, layers=[2])
-    assert len({cfg.compute_hash() for cfg in [disabled, enabled, subset]}) == 3
+def test_stats_mode_preserves_omitted_and_explicit_semantics():
+    assert resolve_expert_load_stats_mode(None, False) == "disabled"
+    assert resolve_expert_load_stats_mode(None, True) == "legacy"
+    assert resolve_expert_load_stats_mode(ExpertLoadStatsConfig(), True) == "disabled"
     assert (
-        enabled.compute_hash()
-        == ExpertLoadStatsConfig(
-            enabled=True, log_interval=7, output_dir="unused"
-        ).compute_hash()
+        resolve_expert_load_stats_mode(
+            ExpertLoadStatsConfig(trace_output_dir="unused"), True
+        )
+        == "disabled"
+    )
+    assert (
+        resolve_expert_load_stats_mode(ExpertLoadStatsConfig(enabled=True), True)
+        == "explicit"
     )
 
 
@@ -83,7 +84,7 @@ def test_disabled_stats_do_not_construct_tracker(monkeypatch):
 
 def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
     config = ExpertLoadStatsConfig(
-        enabled=True, trace=True, output_dir=str(tmp_path), log_interval=2
+        enabled=True, trace_output_dir=str(tmp_path), log_interval=2
     )
     reporter = ExpertLoadReporter(config, [3, 7], 3, {"dp_rank": 2, "tp_rank": 0})
     first = np.array([[1, 2, 0], [0, 1, 2]], dtype=np.int64)
@@ -91,7 +92,7 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
     records = reporter.consume(first, first[None], [1], 1, 0, False)
     records += reporter.consume(second, second[None], [2], 2, 1, True)
     summaries = [r for r in records if r["event"] == "vllm.expert_load"]
-    assert [r["counts"] for r in summaries] == [[1, 4, 1], [3, 1, 2]]
+    assert [r["counts"] for r in summaries] == [[0, 2, 1], [3, 0, 0]]
     assert summaries[0]["max_mean_ratio"] == 2.0
     assert summaries[0]["dropped_trace_iterations"] == 1
     assert all("export_errors" not in record for record in records)
@@ -128,29 +129,12 @@ def test_slow_writer_slot_cannot_be_reused():
     assert stats.slots[0].iterations == [9]
 
 
-def test_cumulative_summary_retains_counts_without_changing_trace_rows():
-    reporter = ExpertLoadReporter(
-        ExpertLoadStatsConfig(enabled=True, reset_after_log=False, detail="summary"),
-        [2],
-        3,
-        {"dp_rank": 0},
-    )
-    counts = np.array([[1, 2, 0]], dtype=np.int64)
-    for step in (1, 2):
-        records = reporter.consume(counts, counts[None], [step], step, 0, True)
-        assert records[0]["counts"] == [1, 2, 0]
-        assert "counts" not in records[1]
-        assert records[1]["assignments"] == 3 * step
-        assert records[1]["step_begin"] == 1
-        assert records[1]["step_end"] == step
-
-
 @pytest.mark.parametrize("operation", ["mkdir", "open"])
 def test_writer_errors_disable_file_export_without_failing_serving(
     tmp_path, monkeypatch, caplog_vllm, operation
 ):
     reporter = ExpertLoadReporter(
-        ExpertLoadStatsConfig(enabled=True, output_dir=str(tmp_path)),
+        ExpertLoadStatsConfig(enabled=True, trace_output_dir=str(tmp_path)),
         [2],
         64,
         {"dp_rank": 0},
@@ -172,7 +156,7 @@ def test_writer_errors_disable_file_export_without_failing_serving(
 
 def test_summary_logging_is_bounded_and_keeps_vectors_in_jsonl(tmp_path, caplog_vllm):
     reporter = ExpertLoadReporter(
-        ExpertLoadStatsConfig(enabled=True, output_dir=str(tmp_path)),
+        ExpertLoadStatsConfig(enabled=True, trace_output_dir=str(tmp_path)),
         list(range(4)),
         64,
         {"dp_rank": 0},
@@ -239,30 +223,18 @@ def test_activation_discards_warmup_counts_and_summary(monkeypatch):
     assert stats.num_valid_tokens.item() == 0
 
 
-@pytest.mark.parametrize(
-    "trace,interval,limit,expected",
-    [
-        (False, 1, 8, []),
-        (True, 1, 3, [1, 2, 3]),
-        (True, 2, 5, [1, 3, 5]),
-    ],
-)
-def test_trace_sampling_and_limit_do_not_skip_summary_steps(
-    monkeypatch, trace, interval, limit, expected
-):
+@pytest.mark.parametrize("trace,expected", [(False, []), (True, list(range(1, 9)))])
+def test_trace_sampling_does_not_skip_summary_steps(monkeypatch, trace, expected):
     import vllm.v1.worker.expert_load_stats as stats_module
 
     stats: Any = object.__new__(ExpertLoadStats)
     stats.config = ExpertLoadStatsConfig(
         enabled=True,
-        trace=trace,
-        output_dir="unused",
-        trace_interval=interval,
-        trace_max_iterations=limit,
-        flush_interval=64,
+        trace_output_dir="unused" if trace else None,
+        window_size=64,
         log_interval=100,
     )
-    stats.iteration, stats.summary_begin, stats.dropped = 0, 1, 0
+    stats.iteration, stats.dropped = 0, 0
     stats.counts = torch.zeros((1, 3), dtype=torch.int64)
     stats.summary = torch.zeros_like(stats.counts)
     stats.num_valid_tokens = torch.tensor(1)
@@ -281,8 +253,8 @@ def test_full_export_queue_drops_trace_only(monkeypatch):
     import vllm.v1.worker.expert_load_stats as stats_module
 
     stats: Any = object.__new__(ExpertLoadStats)
-    stats.config = ExpertLoadStatsConfig(enabled=True, trace=True, output_dir="unused")
-    stats.iteration, stats.summary_begin, stats.dropped = 0, 1, 0
+    stats.config = ExpertLoadStatsConfig(enabled=True, trace_output_dir="unused")
+    stats.iteration, stats.dropped = 0, 0
     stats.counts = torch.zeros((1, 3), dtype=torch.int64)
     stats.summary = torch.zeros_like(stats.counts)
     stats.num_valid_tokens = torch.tensor(1)
@@ -315,6 +287,7 @@ def test_gpu_histogram_masks_padding_invalid_and_unowned_tokens(
         ids,
         counts,
         valid,
+        None,
         5,
         2,
         2,
@@ -324,7 +297,8 @@ def test_gpu_histogram_masks_padding_invalid_and_unowned_tokens(
         offset,
         num_experts,
         triton.next_power_of_2(num_experts),
-        256,
+        HAS_MAP=False,
+        BLOCK_SIZE=256,
     )
     expected = torch.zeros(num_experts, dtype=torch.int64)
     for token, row in enumerate(ids.cpu().tolist()):
@@ -336,13 +310,41 @@ def test_gpu_histogram_masks_padding_invalid_and_unowned_tokens(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_gpu_histogram_maps_logical_ids_to_physical_slots():
+    from vllm.triton_utils import triton
+
+    ids = torch.tensor([[0, 1], [2, 1]], device="cuda", dtype=torch.int32)
+    global_to_physical = torch.tensor([2, 0, 1], device="cuda", dtype=torch.int32)
+    counts = torch.zeros(3, dtype=torch.int64, device="cuda")
+    valid = torch.tensor(2, dtype=torch.int32, device="cuda")
+    _record_expert_load[(1,)](
+        ids,
+        counts,
+        valid,
+        global_to_physical,
+        2,
+        2,
+        2,
+        1,
+        0,
+        2,
+        0,
+        3,
+        triton.next_power_of_2(3),
+        HAS_MAP=True,
+        NUM_LOGICAL_EXPERTS=3,
+        BLOCK_SIZE=256,
+    )
+    torch.testing.assert_close(counts.cpu(), torch.tensor([2, 1, 1]))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
     config = ExpertLoadStatsConfig(
         enabled=True,
-        trace=True,
-        output_dir=str(tmp_path),
+        trace_output_dir=str(tmp_path),
         log_interval=2,
-        flush_interval=2,
+        window_size=2,
     )
     stats = ExpertLoadStats(
         config, [4], 64, {"dp_rank": 0, "tp_rank": 0}, torch.device("cuda")
@@ -372,7 +374,7 @@ def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
     assert [r["counts"] for r in traces] == [[1, 1, 0] + [0] * 61, [1, 2, 3] + [0] * 61]
     summary = [r for r in records if r["event"] == "vllm.expert_load"]
     assert len(summary) == 1
-    assert summary[0]["counts"] == [2, 3, 3] + [0] * 61
+    assert summary[0]["counts"] == [1, 2, 3] + [0] * 61
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
@@ -407,5 +409,5 @@ def test_gpu_eplb_fusion_preserves_mapping_and_sampling(record_eplb):
     )
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(physical, reference)
-    torch.testing.assert_close(logical.cpu(), torch.tensor([1, 2, 1] + [0] * 61))
+    torch.testing.assert_close(logical.cpu(), torch.tensor([2, 1, 1] + [0] * 61))
     torch.testing.assert_close(mapping, original_mapping)

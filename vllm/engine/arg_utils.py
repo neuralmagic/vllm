@@ -778,7 +778,7 @@ class EngineArgs:
     worker_extension_cls: str = ParallelConfig.worker_extension_cls
 
     profiler_config: ProfilerConfig = get_field(VllmConfig, "profiler_config")
-    expert_load_stats_config: ExpertLoadStatsConfig = get_field(
+    expert_load_stats_config: ExpertLoadStatsConfig | None = get_field(
         VllmConfig, "expert_load_stats_config"
     )
 

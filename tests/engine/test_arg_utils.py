@@ -78,6 +78,26 @@ def test_expert_load_stats_cli(options, enable_eplb, tmp_path):
     assert args.enable_eplb == enable_eplb
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], None),
+        (["--expert-load-stats-config", "{}"], False),
+        (["--expert-load-stats-config.enabled", "false"], False),
+    ],
+)
+def test_expert_load_stats_cli_preserves_omitted_config(options, expected, tmp_path):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(
+        parser.parse_args(["--model", str(tmp_path), *options])
+    )
+    if expected is None:
+        assert args.expert_load_stats_config is None
+    else:
+        assert args.expert_load_stats_config is not None
+        assert args.expert_load_stats_config.enabled is expected
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
