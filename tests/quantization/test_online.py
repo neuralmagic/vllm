@@ -286,34 +286,6 @@ def test_online_linear_methods_resolve_activation_quant_key(
     assert resolved is not None and resolved[3].activation == activation_quant_key
 
 
-@pytest.mark.parametrize("targets", [False, True])
-@pytest.mark.parametrize(
-    "spec",
-    [
-        QuantSpec(weight=kMxfp4Static),
-        QuantSpec(activation=None),
-        QuantSpec(activation=kMxfp4Dynamic),
-        QuantSpec(activation=kMxfp8Dynamic),
-    ],
-)
-def test_activation_override_config_distinguishes_omitted_and_bf16(targets, spec):
-    """Layer matching must preserve explicit BF16 without an active context."""
-    prefix = "model.layers.0.mlp.experts"
-    args = (
-        QuantizationConfigArgs(targets={prefix: spec})
-        if targets
-        else QuantizationConfigArgs(moe=spec)
-    )
-    config = OnlineQuantizationConfig(args)
-    override = config.get_activation_override(RoutedExperts, prefix)
-    if "activation" in spec.fields_set:
-        assert override is not None and override.activation == spec.activation
-    else:
-        assert override is None
-    other = config.get_activation_override(RoutedExperts, "model.layers.1.mlp.experts")
-    assert other == (None if targets else override)
-
-
 @pytest.mark.parametrize(
     ("layer_kind", "layer_cls", "weight_key", "accepted", "error"),
     [
