@@ -31,6 +31,7 @@ from vllm.distributed.eplb.rebalance_execute import (
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
+from vllm.v1.worker.expert_load_stats import _compute_legacy_eplb_load_stats
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
 
 
@@ -94,6 +95,9 @@ def _make_model_state(
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
         expert_load_window=loads.unsqueeze(0),
+        physical_slot_owners=None,
+        map_generations=[0] * phy2log.shape[0],
+        map_snapshots=[{0: tuple(row.tolist())} for row in phy2log],
         last_expert_load=logcnt,
         model_name="map-test",
         model=torch.nn.Module(),
@@ -177,6 +181,10 @@ def test_commit_eplb_maps_shape_change():
     assert model_state.physical_to_logical_map.shape[1] == num_physical + 2
     assert model_state.physical_to_logical_map.data_ptr() == storage.data_ptr()
     assert torch.equal(model_state.physical_to_logical_map, new_phy2log_larger)
+    assert model_state.map_generations == [1, 1]
+    assert model_state.map_snapshots is not None
+    assert model_state.map_snapshots[0][0] == tuple([-1] * num_physical)
+    assert model_state.map_snapshots[0][1] == tuple(new_phy2log_larger[0].tolist())
 
 
 def test_commit_eplb_maps_for_layer_logical_padding():
@@ -204,6 +212,9 @@ def test_commit_eplb_maps_for_layer_logical_padding():
     model_state._commit_eplb_maps_for_layer(new_phy2log[layer], layer)
 
     assert torch.all(model_state.logical_to_physical_map[layer, :, 2] == -1)
+    assert model_state.map_generations == [1, 0]
+    assert model_state.map_snapshots is not None
+    assert model_state.map_snapshots[0][1] == tuple(new_phy2log[layer].tolist())
 
 
 def test_commit_eplb_maps_for_layer_shape_assert():
@@ -667,9 +678,7 @@ def test_rank_load_imbalance_matches_logged_balancedness():
         [torch.randperm(num_experts, generator=gen) for _ in range(num_layers)]
     )
     per_rank = torch.gather(loads, 1, mapping).reshape(num_layers, ep_size, -1)
-    avg_tokens, max_tokens = eplb_state_module._compute_eplb_load_stats(
-        per_rank.sum(-1).float()
-    )
+    avg_tokens, max_tokens = _compute_legacy_eplb_load_stats(per_rank.sum(-1).float())
     assert eplb_state_module._rank_load_imbalance(
         loads, mapping, ep_size
     ) == pytest.approx((max_tokens / avg_tokens).item())

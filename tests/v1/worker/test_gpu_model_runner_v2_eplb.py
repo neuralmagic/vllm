@@ -29,9 +29,17 @@ class FakeMemoryProfiler:
 class FakeEplbState:
     instances: list["FakeEplbState"] = []
 
-    def __init__(self, parallel_config: Any, device: torch.device):
+    def __init__(
+        self,
+        parallel_config: Any,
+        device: torch.device,
+        trace_window_size: int = 0,
+        track_stats: bool = False,
+    ):
         self.parallel_config = parallel_config
         self.device = device
+        self.trace_window_size = trace_window_size
+        self.track_stats = track_stats
         self.add_model_calls: list[tuple[Any, Any, str | None]] = []
         self.step_calls: list[tuple[bool, bool, bool]] = []
         self.async_started = False
@@ -49,7 +57,15 @@ class FakeEplbState:
     ) -> None:
         self.add_model_calls.append((model, model_config, model_name))
 
-    def step(self, is_dummy: bool, is_profile: bool, *, log_stats: bool) -> None:
+    def step(
+        self,
+        is_dummy: bool,
+        is_profile: bool,
+        *,
+        log_stats: bool,
+        stats_record: bool = False,
+        stats_trace: bool = False,
+    ) -> None:
         self.step_calls.append((is_dummy, is_profile, log_stats))
 
     def start_async_loop(self) -> None:

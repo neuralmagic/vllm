@@ -27,9 +27,15 @@ from vllm.platforms import current_platform
 from vllm.v1.worker.expert_load_stats import (
     ExpertLoadReporter,
     ExpertLoadStats,
+    ExpertLoadStatsGroup,
     _advance_trace_window,
+    _available_trace_rows,
+    _balancedness_range,
+    _destination_rank_counts,
     _make_report_plan,
+    _reduce_to_ep_leader,
     _requires_sample,
+    _trace_history_rows,
     _trace_window_steps,
 )
 
@@ -85,6 +91,23 @@ def test_unknown_dispatch_shape_fails_closed():
         owned_token_span(13, 1, 0, 2, True, [5, 7], [3, 3, 4, 4])
 
 
+def test_uneven_dp_ownership_keeps_small_source_owned_counts():
+    routing_rows = np.array([[0, 3], [1, 3], [2, 4], [0, 4], [4, 4]])
+    dp_sizes = [2, 3]
+    local_sizes = [1, 1, 2, 1]
+    counts_by_dp = []
+    for dp_rank in range(2):
+        start, end, _ = owned_token_span(
+            len(routing_rows), dp_rank, 0, 1, True, dp_sizes, local_sizes
+        )
+        counts_by_dp.append(
+            np.bincount(routing_rows[start:end].reshape(-1), minlength=5)
+        )
+    reduced_counts = np.sum(counts_by_dp, axis=0)
+    np.testing.assert_array_equal(reduced_counts, [2, 1, 1, 2, 4])
+    assert reduced_counts.min() == 1
+
+
 def test_disabled_stats_do_not_construct_tracker(monkeypatch):
     config = SimpleNamespace(expert_load_stats_config=ExpertLoadStatsConfig())
     monkeypatch.setattr(ExpertLoadStats, "__init__", Mock(side_effect=AssertionError))
@@ -96,28 +119,54 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
         enabled=True, trace_output_dir=str(tmp_path), log_interval=2
     )
     reporter = ExpertLoadReporter(config, [3, 7], 3, {"dp_rank": 2, "tp_rank": 0})
+    generations = [[0, 0]]
+    summary_generations = [0, 0]
+    maps = {(0, 0): (0, 1, 2), (1, 0): (2, 1, 0)}
     first = np.array([[1, 2, 0], [0, 1, 2]], dtype=np.int64)
     second = np.array([[0, 2, 1], [3, 0, 0]], dtype=np.int64)
-    records = reporter.consume(first, first[None], [1], 1, 0, False)
-    records += reporter.consume(second, second[None], [2], 2, 1, True)
+    records = reporter.consume(
+        first, first[None], [1], 1, 0, False, generations, summary_generations, maps
+    )
+    records += reporter.consume(
+        second, second[None], [2], 2, 1, True, generations, summary_generations, maps
+    )
     summaries = [r for r in records if r["event"] == "vllm.expert_load"]
     assert [r["counts"] for r in summaries] == [[0, 2, 1], [3, 0, 0]]
     assert summaries[0]["max_mean_ratio"] == 2.0
     assert summaries[0]["dropped_trace_iterations"] == 1
+    assert summaries[0]["map_generation"] == 0
     assert all("export_errors" not in record for record in records)
-    assert [(r["iteration"], r["layer"]) for r in records[:4]] == [
+    map_record = next(
+        i
+        for i, record in enumerate(records)
+        if record["event"] == "vllm.expert_load.physical_to_logical_map"
+    )
+    first_count = next(
+        i
+        for i, record in enumerate(records)
+        if record["event"] == "vllm.expert_load.iteration"
+    )
+    assert map_record < first_count
+    assert [
+        (r["iteration"], r["layer"])
+        for r in records
+        if r["event"] == "vllm.expert_load.iteration"
+    ] == [
         (1, 3),
         (1, 7),
         (2, 3),
         (2, 7),
     ]
     reporter.write(records)
+    assert reporter.written_maps == {(0, 0), (1, 0)}
     assert reporter.path is not None
     assert [
         json.loads(line) for line in reporter.path.read_text().splitlines()
     ] == records
     empty = np.zeros_like(first)
-    next_records = reporter.consume(empty, empty[None][:0], [], 3, 0, True)
+    next_records = reporter.consume(
+        empty, empty[None][:0], [], 3, 0, True, [], summary_generations, maps
+    )
     assert next_records[0]["step_begin"] == 3
     assert next_records[0]["counts"] == [0, 0, 0]
     assert next_records[0]["max_mean_ratio"] == 0
@@ -149,7 +198,8 @@ def test_writer_errors_disable_file_export_without_failing_serving(
         {"dp_rank": 0},
     )
     counts = np.ones((1, 64), dtype=np.int64)
-    records = reporter.consume(counts, counts[None][:0], [], 1, 0, True)
+    maps = {(0, 0): tuple(range(64))}
+    records = reporter.consume(counts, counts[None][:0], [], 1, 0, True, [], [0], maps)
     failed_write = Mock(side_effect=OSError("disk full"))
     monkeypatch.setattr(Path, operation, failed_write)
     reporter.write(records)
@@ -157,9 +207,12 @@ def test_writer_errors_disable_file_export_without_failing_serving(
     failed_write.assert_called_once()
     assert reporter.export_errors == 1
     assert caplog_vllm.text.count("JSONL export disabled") == 1
-    next_records = reporter.consume(counts, counts[None][:0], [], 2, 0, True)
-    assert next_records[0]["assignments"] == 64
-    assert "export_errors" not in next_records[0]
+    next_records = reporter.consume(
+        counts, counts[None][:0], [], 2, 0, True, [], [0], maps
+    )
+    next_summary = next(r for r in next_records if r["event"] == "vllm.expert_load")
+    assert next_summary["assignments"] == 64
+    assert "export_errors" not in next_summary
     assert "1 export errors" in caplog_vllm.text
 
 
@@ -171,10 +224,15 @@ def test_summary_logging_is_bounded_and_keeps_vectors_in_jsonl(tmp_path, caplog_
         {"dp_rank": 0},
     )
     counts = np.ones((4, 64), dtype=np.int64)
-    records = reporter.consume(counts, counts[None][:0], [], 1, 0, True)
-    reporter.write(records)
+    maps = {(i, 0): tuple(range(64)) for i in range(4)}
+    records = reporter.consume(
+        counts, counts[None][:0], [], 1, 0, True, [], [0] * 4, maps
+    )
+    reporter.write(records, np.ones((4, 2), dtype=np.int64))
     assert len(caplog_vllm.records) == 1
     assert "256 assignments" in caplog_vllm.text
+    assert "destination-rank assignments [4, 4]" in caplog_vllm.text
+    assert "balancedness min/mean/max 1.0000/1.0000/1.0000" in caplog_vllm.text
     assert "counts" not in caplog_vllm.text
     assert reporter.path is not None
     assert all(
@@ -242,6 +300,118 @@ def test_summary_only_skips_steps_without_a_report():
 def test_trace_report_windows_overlap_and_clip_to_first_step():
     assert _trace_window_steps(3, 4) == [1, 2, 3]
     assert _trace_window_steps(6, 4) == [3, 4, 5, 6]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_eplb_counters_and_trace_history_are_reused():
+    config = ExpertLoadStatsConfig(
+        enabled=True, trace_output_dir="unused", window_size=4
+    )
+    counts = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+    history = torch.zeros((8, 2, 8), dtype=torch.int32, device="cuda")
+    stats = ExpertLoadStats(
+        config,
+        [0, 1],
+        8,
+        {"ep_rank": 0},
+        torch.device("cuda"),
+        shared_load_buffer=counts,
+        shared_trace_history=history,
+    )
+
+    assert stats.counts.data_ptr() == counts.data_ptr()
+    assert stats.trace_history is history
+    stats.close()
+
+
+def test_shared_eplb_history_rows_follow_its_ring_index():
+    assert _trace_history_rows(3, 10, [8, 9, 10], 8) == [1, 2, 3]
+    assert _trace_history_rows(0, 10, [8, 9, 10], 8) == [6, 7, 0]
+    assert _available_trace_rows({7: 4, 8: 5, 10: 6}, [7, 8, 9, 10]) == (
+        (7, 8, 10),
+        [4, 5, 6],
+    )
+
+
+def test_destination_rank_loads_follow_resolved_noncontiguous_owners():
+    physical_counts = np.array([[1, 2, 3, 4, 5], [3, 0, 2, 1, 0]])
+    owners = [np.array([2, 0, 2, 1, 0]), np.array([1, 0, 2, 1])]
+    rank_counts = _destination_rank_counts(physical_counts, owners, 3)
+    np.testing.assert_array_equal(rank_counts, [[7, 4, 4], [0, 4, 2]])
+    np.testing.assert_allclose(
+        _balancedness_range(rank_counts),
+        (0.5, (5 / 7 + 0.5) / 2, 5 / 7),
+    )
+
+
+def test_ep_reduction_sums_source_owned_small_counts(monkeypatch):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    payload = torch.tensor([[[1]], [[0]]], dtype=torch.int64)
+    remote_source_counts = torch.tensor([[[0]], [[1]]], dtype=torch.int64)
+
+    def reduce(value, *, dst, group):
+        value.add_(remote_source_counts)
+
+    monkeypatch.setattr(stats_module.torch.distributed, "reduce", reduce)
+    ep_group = SimpleNamespace(
+        world_size=2, rank_in_group=0, ranks=[0, 1], device_group=object()
+    )
+    assert _reduce_to_ep_leader(payload, ep_group)
+    torch.testing.assert_close(payload, torch.tensor([[[1]], [[1]]]))
+
+
+def test_target_and_draft_reports_share_one_ep_collective(monkeypatch):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    report = SimpleNamespace(
+        step_end=4,
+        plan=None,
+        trace_generations=[],
+        summary_generations=[],
+        maps={},
+    )
+    trackers = [
+        SimpleNamespace(
+            report_snapshot=torch.tensor([[[1, 2]], [[6, 7]]]),
+            pending_report=report,
+            ep_group=object(),
+            finish_step=Mock(),
+            _queue_report=Mock(),
+        ),
+        SimpleNamespace(
+            report_snapshot=torch.tensor(
+                [[[3, 4, 5], [8, 9, 10]], [[0, 1, 2], [3, 4, 5]]]
+            ),
+            pending_report=report,
+            ep_group=object(),
+            finish_step=Mock(),
+            _queue_report=Mock(),
+        ),
+    ]
+    group = ExpertLoadStatsGroup.__new__(ExpertLoadStatsGroup)
+    group.trackers = trackers
+    group.layer_slices = [(0, 1, 2), (1, 3, 3)]
+    group.report_payload = torch.zeros((2, 3, 3), dtype=torch.int64)
+    reduce = Mock(return_value=True)
+    monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
+
+    group.finish_step()
+
+    reduce.assert_called_once()
+    torch.testing.assert_close(
+        reduce.call_args.args[0],
+        torch.tensor(
+            [
+                [[1, 2, 0], [3, 4, 5], [8, 9, 10]],
+                [[6, 7, 0], [0, 1, 2], [3, 4, 5]],
+            ]
+        ),
+    )
+    assert all(
+        tracker._queue_report.call_args.kwargs["already_reduced"]
+        for tracker in trackers
+    )
 
 
 def test_writer_backpressure_drops_trace_detail_but_keeps_summary_plan():

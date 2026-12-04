@@ -63,7 +63,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
-from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+from vllm.model_executor.models.interfaces import (
+    get_mixture_of_experts_model,
+    requires_raw_input_tokens,
+)
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -98,7 +101,7 @@ from vllm.v1.watermarking.spec_decode import (
     speculative_target_watermark_key,
 )
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
-from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+from vllm.v1.worker.expert_load_stats import ExpertLoadStats, ExpertLoadStatsGroup
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -387,7 +390,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
             self.vllm_config.expert_load_stats_config,
         )
-        self.expert_load_stats: ExpertLoadStats | None = None
+        self.expert_load_stats: ExpertLoadStatsGroup | None = None
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
@@ -589,8 +592,72 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model, self.model_config
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
-        self.expert_load_stats = ExpertLoadStats.create(
-            self.vllm_config, self.model, self.device
+        stats_trackers = []
+        target_stats = ExpertLoadStats.create(self.vllm_config, self.model, self.device)
+        if target_stats is not None:
+            stats_trackers.append(target_stats)
+
+        if (
+            isinstance(self.speculator, DraftModelSpeculator)
+            and self.speculative_config is not None
+            and not self.speculative_config.prefill_context_kv_only
+        ):
+            draft_model = self.speculator.model
+            draft_moe = get_mixture_of_experts_model(draft_model)
+            draft_config = self.speculative_config
+            draft_eligible = (
+                draft_moe is not None
+                and draft_config is not None
+                and draft_config.draft_model_config is not None
+                and type(draft_config.speculator_config).supports_draft_eplb(
+                    draft_config.draft_model_config
+                )
+            )
+            if draft_moe is not None and not draft_eligible:
+                logger.warning_once(
+                    "Skipping expert-load stats for the draft MoE model because "
+                    "its speculative method does not support draft EPLB."
+                )
+            elif draft_eligible:
+                assert draft_moe is not None
+                draft_has_eplb = any(
+                    getattr(getattr(layer, "router", None), "eplb_state", None)
+                    is not None
+                    for layer in draft_moe.moe_layers
+                )
+                if self.eplb.legacy_stats and self.parallel_config.enable_eplb:
+                    if target_stats is None and draft_has_eplb:
+                        draft_stats = ExpertLoadStats.create(
+                            self.vllm_config,
+                            draft_model,
+                            self.device,
+                            model_role="draft",
+                        )
+                        if draft_stats is not None:
+                            stats_trackers.append(draft_stats)
+                    elif not draft_has_eplb:
+                        logger.warning_once(
+                            "Legacy expert balancedness reporting skips the draft "
+                            "MoE model because it is not registered with EPLB."
+                        )
+                else:
+                    try:
+                        draft_stats = ExpertLoadStats.create(
+                            self.vllm_config,
+                            draft_model,
+                            self.device,
+                            model_role="draft",
+                        )
+                    except ValueError as exc:
+                        logger.warning_once(
+                            "Skipping expert-load stats for the draft MoE model: %s",
+                            exc,
+                        )
+                    else:
+                        if draft_stats is not None:
+                            stats_trackers.append(draft_stats)
+        self.expert_load_stats = (
+            ExpertLoadStatsGroup(stats_trackers) if stats_trackers else None
         )
         self.eplb.set_stats_owner(self.expert_load_stats is not None)
 
@@ -1913,7 +1980,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 if stats is not None and stats_step:
-                    stats.finish_step()
+                    stats.finish_step(history_step=self.eplb.history_step)
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
@@ -1972,7 +2039,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             if stats is not None and stats_step:
-                stats.finish_step()
+                stats.finish_step(history_step=self.eplb.history_step)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None

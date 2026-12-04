@@ -72,7 +72,22 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
             if stats is not None and (
                 not is_dummy or kwargs.get("stats_scheduler_step")
             ):
-                stats.finish_step(clear_shared=kwargs.get("skip_eplb", False))
+                stats.finish_step(
+                    clear_shared=kwargs.get("skip_eplb", False),
+                    history_step=self.eplb.history_step,
+                )
+            if (
+                stats is not None
+                and self.eplb.legacy_stats
+                and self.eplb.state is not None
+                and (not is_dummy or kwargs.get("stats_scheduler_step"))
+                and not kwargs.get("is_profile", False)
+                and not kwargs.get("skip_eplb", False)
+            ):
+                if is_dummy:
+                    for model_state in self.eplb.state.model_states.values():
+                        model_state.expert_load_pass.zero_()
+                stats.log_legacy_eplb(self.eplb.state)
             if kwargs.get("skip_eplb", False):
                 return result
             is_profile = kwargs.get("is_profile", False) if is_dummy else False
@@ -114,16 +129,16 @@ class EPLBController:
     ):
         self.parallel_config = parallel_config
         self.device = device
+        self.stats_config = stats_config
         self.state: EplbState | None = None
         self.suppressed = False
         self._has_registered_models = False
         self.stats_owner = False
-        self.legacy_stats = (
-            resolve_expert_load_stats_mode(
-                stats_config, parallel_config.eplb_config.log_balancedness
-            )
-            == "legacy"
+        stats_mode = resolve_expert_load_stats_mode(
+            stats_config, parallel_config.eplb_config.log_balancedness
         )
+        self.legacy_stats = stats_mode == "legacy"
+        self.stats_enabled = stats_mode != "disabled"
         self.stats_recording = False
 
     @contextmanager
@@ -150,7 +165,19 @@ class EPLBController:
         self.state = None
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
-            self.state = EplbState(self.parallel_config, self.device)
+            trace_window_size = (
+                self.stats_config.window_size
+                if self.stats_config is not None
+                and self.stats_config.enabled
+                and self.stats_config.trace_output_dir
+                else 0
+            )
+            self.state = EplbState(
+                self.parallel_config,
+                self.device,
+                trace_window_size,
+                self.stats_enabled,
+            )
 
     def set_stats_owner(self, enabled: bool) -> None:
         self.stats_owner = enabled
@@ -160,7 +187,13 @@ class EPLBController:
                 log_stats=self.legacy_stats, stats_record=False
             )
 
+    @property
+    def history_step(self) -> int | None:
+        return self.state.expert_load_window_step if self.state is not None else None
+
     def set_stats_recording(self, enabled: bool) -> None:
+        if self.legacy_stats:
+            enabled = False
         if not self.stats_owner or self.stats_recording == enabled:
             return
         self.stats_recording = enabled
@@ -250,6 +283,13 @@ class EPLBController:
             is_profile,
             log_stats=self.legacy_stats,
             stats_record=self.stats_recording,
+            stats_trace=(
+                not is_dummy
+                and self.stats_recording
+                and self.stats_config is not None
+                and self.stats_config.enabled
+                and bool(self.stats_config.trace_output_dir)
+            ),
         )
 
     def prepare_forward(
