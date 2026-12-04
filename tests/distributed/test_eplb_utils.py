@@ -140,7 +140,9 @@ def test_shared_history_covers_policy_and_trace_windows():
     state = EplbState(ParallelConfig(), torch.device("cpu"), trace_window_size=6)
 
     assert no_trace_state.expert_load_policy_eligibility is None
+    assert no_trace_state.map_snapshot_capacity == 1
     assert state.expert_load_history_size == state.expert_load_window_size + 6
+    assert state.map_snapshot_capacity == 3
     assert state.expert_load_policy_eligibility is not None
     assert state.expert_load_policy_eligibility.numel() == (
         state.expert_load_history_size
@@ -333,6 +335,31 @@ def test_commit_eplb_maps_for_layer_logical_padding():
     assert model_state.map_generations == [1, 0]
     assert model_state.map_snapshots is not None
     assert model_state.map_snapshots[0][1] == tuple(new_phy2log[layer].tolist())
+
+
+def test_map_snapshots_keep_current_and_two_old_generations():
+    num_layers, num_logical, num_physical = 1, 4, 6
+    model_state = _make_model_state(
+        phy2log=torch.zeros(num_layers, num_physical, dtype=torch.long),
+        log2phy=torch.full((num_layers, num_logical, 2), -1, dtype=torch.long),
+        logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
+    )
+    model_state.map_snapshot_capacity = 3
+
+    for generation in range(1, 5):
+        new_map = (torch.arange(num_physical, dtype=torch.long) + generation) % (
+            num_logical
+        )
+        model_state._commit_eplb_maps_for_layer(new_map, 0)
+
+    assert model_state.map_generations == [4]
+    assert model_state.map_snapshots == [
+        {
+            2: tuple(((torch.arange(num_physical) + 2) % num_logical).tolist()),
+            3: tuple(((torch.arange(num_physical) + 3) % num_logical).tolist()),
+            4: tuple(((torch.arange(num_physical) + 4) % num_logical).tolist()),
+        }
+    ]
 
 
 def test_commit_eplb_maps_for_layer_shape_assert():

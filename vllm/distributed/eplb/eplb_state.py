@@ -425,7 +425,7 @@ class EplbState:
         self.parallel_config = parallel_config
         self.device = device
         self.trace_window_size = trace_window_size
-        self.map_snapshot_capacity = max(1, trace_window_size + 1)
+        self.map_snapshot_capacity = min(3, max(1, trace_window_size + 1))
         self.track_stats = track_stats
         self.model_states: dict[str, EplbModelState] = {}
         self.policy: AbstractEplbPolicy = self.create_policy()

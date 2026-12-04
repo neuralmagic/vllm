@@ -55,6 +55,34 @@ def _available_trace_rows(
     return steps, [step_to_row[step] for step in steps]
 
 
+def _trace_drop_details(
+    layers: list[int],
+    steps: Sequence[int],
+    generations: Sequence[Sequence[int]],
+    reason: str,
+    maps: dict[tuple[int, int], tuple[int, ...]] | None = None,
+) -> list[dict[str, Any]]:
+    dropped: dict[tuple[int, int], list[int]] = {}
+    for step, layer_generations in zip(steps, generations):
+        for layer_index, generation in enumerate(layer_generations):
+            if maps is not None and (layer_index, generation) in maps:
+                continue
+            dropped.setdefault((layer_index, generation), []).append(step)
+    return [
+        {
+            "layer": layers[layer_index],
+            "map_generation": generation,
+            "sample_window": {
+                "step_begin": min(dropped_steps),
+                "step_end": max(dropped_steps),
+            },
+            "dropped_iterations": len(dropped_steps),
+            "reason": reason,
+        }
+        for (layer_index, generation), dropped_steps in dropped.items()
+    ]
+
+
 @dataclass(frozen=True)
 class _ExpertLoadReportPlan:
     report_summary: bool
@@ -233,9 +261,32 @@ class ExpertLoadReporter:
         summary_generations: list[int],
         maps: dict[tuple[int, int], tuple[int, ...]],
         dropped_summary_intervals: int = 0,
+        dropped_trace_details: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         self.dropped += dropped
         records: list[dict[str, Any]] = []
+        records.extend(
+            {
+                "event": "vllm.expert_load.trace_dropped",
+                **self.labels,
+                **detail,
+            }
+            for detail in dropped_trace_details or ()
+        )
+        records.extend(
+            {
+                "event": "vllm.expert_load.trace_dropped",
+                **self.labels,
+                **detail,
+            }
+            for detail in _trace_drop_details(
+                self.layers,
+                iterations,
+                trace_generations,
+                "map_snapshot_unavailable",
+                maps,
+            )
+        )
         sample_window = (
             {"step_begin": iterations[0], "step_end": iterations[-1]}
             if iterations
@@ -286,6 +337,20 @@ class ExpertLoadReporter:
                 has_map = (index, generation) in maps
                 if self.path is not None and not has_map:
                     self.dropped_map_rows += 1
+                    records.append(
+                        {
+                            "event": "vllm.expert_load.trace_dropped",
+                            **self.labels,
+                            "layer": layer,
+                            "map_generation": generation,
+                            "sample_window": {
+                                "step_begin": step_end,
+                                "step_end": step_end,
+                            },
+                            "dropped_iterations": 1,
+                            "reason": "map_snapshot_unavailable",
+                        }
+                    )
                 total = int(counts.sum())
                 mean = total / len(counts)
                 record = {
@@ -416,6 +481,7 @@ class _ExportSlot:
     generations: list[list[int]] = field(default_factory=list)
     summary_generations: list[int] = field(default_factory=list)
     maps: dict[tuple[int, int], tuple[int, ...]] = field(default_factory=dict)
+    dropped_trace_details: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -993,6 +1059,7 @@ class ExpertLoadStats:
         self.pending_summary_intervals = 0
         self.pending_summary_generations: list[int] = []
         self.pending_summary_maps: dict[tuple[int, int], tuple[int, ...]] = {}
+        self.pending_summary_dropped_details: list[dict[str, Any]] = []
         self.pending_report: _PendingReport | None = None
         self.slots = [
             _ExportSlot(
@@ -1056,6 +1123,7 @@ class ExpertLoadStats:
                     slot.future.result()  # I/O errors are handled by the reporter.
                     slot.future = None
                 slot.iterations = []
+                slot.dropped_trace_details = []
                 self.current = slot
                 return
 
@@ -1392,8 +1460,24 @@ class ExpertLoadStats:
         if self.pending_summary_step is not None:
             effective_plan = _ExpertLoadReportPlan(True, plan.trace_steps, True)
         self.dropped += _advance_trace_window(self.pending_trace_steps, effective_plan)
+        dropped_trace_details = (
+            _trace_drop_details(
+                self.reporter.layers,
+                plan.trace_steps,
+                trace_generations,
+                "writer_backpressure",
+            )
+            if effective_plan.drop_trace
+            else []
+        )
         slot = self.current
         if slot is None:
+            if not plan.report_summary:
+                if self.pending_summary_step is None:
+                    self._warn_trace_drops(dropped_trace_details)
+                else:
+                    self.pending_summary_dropped_details.extend(dropped_trace_details)
+                return
             if self.pending_summary_step is not None:
                 self.pending_summary_intervals += 1
             self.pending_summary.copy_(payload[0])
@@ -1401,6 +1485,7 @@ class ExpertLoadStats:
             self.pending_summary_dropped += self.dropped
             self.pending_summary_generations = summary_generations
             self.pending_summary_maps = maps
+            self.pending_summary_dropped_details.extend(dropped_trace_details)
             return
 
         queue_previous = self.pending_summary_step is not None
@@ -1415,11 +1500,13 @@ class ExpertLoadStats:
             slot.generations = []
             slot.summary_generations = self.pending_summary_generations
             slot.maps = self.pending_summary_maps
+            slot.dropped_trace_details = self.pending_summary_dropped_details
             self.pending_summary_step = None
             self.pending_summary_dropped = 0
             self.pending_summary_intervals = 0
             self.pending_summary_generations = []
             self.pending_summary_maps = {}
+            self.pending_summary_dropped_details = []
         else:
             slot.device.copy_(payload)
             slot.step_end = step_end
@@ -1434,13 +1521,27 @@ class ExpertLoadStats:
             )
             slot.summary_generations = summary_generations
             slot.maps = maps
+            slot.dropped_trace_details = dropped_trace_details
+        if queue_previous and not plan.report_summary:
+            slot.dropped += self.dropped
+            slot.dropped_trace_details.extend(dropped_trace_details)
         self._flush(slot)
-        if queue_previous:
+        if queue_previous and plan.report_summary:
             self.pending_summary.copy_(payload[0])
             self.pending_summary_step = step_end
             self.pending_summary_dropped = self.dropped
             self.pending_summary_generations = summary_generations
             self.pending_summary_maps = maps
+            self.pending_summary_dropped_details = dropped_trace_details
+
+    @staticmethod
+    def _warn_trace_drops(details: list[dict[str, Any]]) -> None:
+        if details:
+            logger.warning(
+                "Dropping expert-load trace details without an available writer "
+                "slot: %s",
+                details,
+            )
 
     def _flush(self, slot: _ExportSlot) -> None:
         slot.ready.record()
@@ -1469,6 +1570,7 @@ class ExpertLoadStats:
             slot.summary_generations,
             slot.maps,
             slot.dropped_summary_intervals,
+            slot.dropped_trace_details,
         )
         destination_rank_counts = None
         if self.ep_group is not None:
@@ -1496,11 +1598,13 @@ class ExpertLoadStats:
         slot.generations = []
         slot.summary_generations = self.pending_summary_generations
         slot.maps = self.pending_summary_maps
+        slot.dropped_trace_details = self.pending_summary_dropped_details
         self.pending_summary_step = None
         self.pending_summary_dropped = 0
         self.pending_summary_intervals = 0
         self.pending_summary_generations = []
         self.pending_summary_maps = {}
+        self.pending_summary_dropped_details = []
         self._flush(slot)
         assert slot.future is not None
         slot.future.result()
@@ -1553,7 +1657,13 @@ class ExpertLoadStats:
                 slot.generations = []
                 slot.summary_generations = self.pending_summary_generations
                 slot.maps = self.pending_summary_maps
+                slot.dropped_trace_details = self.pending_summary_dropped_details
                 self.pending_summary_step = None
+                self.pending_summary_dropped = 0
+                self.pending_summary_intervals = 0
+                self.pending_summary_generations = []
+                self.pending_summary_maps = {}
+                self.pending_summary_dropped_details = []
                 self._flush(slot)
             for slot in self.slots:
                 if slot.future is not None:

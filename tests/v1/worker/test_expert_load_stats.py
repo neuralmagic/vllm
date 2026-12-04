@@ -40,6 +40,7 @@ from vllm.v1.worker.expert_load_stats import (
     _requires_sample,
     _resolved_static_physical_to_global,
     _static_slot_ownership,
+    _trace_drop_details,
     _trace_history_rows,
     _trace_window_steps,
 )
@@ -291,6 +292,108 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
     assert next_records[0]["counts"] == [0, 0, 0]
     assert next_records[0]["max_mean_ratio"] == 0
     assert next_records[0]["dropped_trace_iterations"] == 0
+
+
+def test_trace_drop_details_identify_layer_generation_and_window():
+    assert _trace_drop_details(
+        [3, 7],
+        [4, 5],
+        [[0, 1], [0, 2]],
+        "writer_backpressure",
+    ) == [
+        {
+            "layer": 3,
+            "map_generation": 0,
+            "sample_window": {"step_begin": 4, "step_end": 5},
+            "dropped_iterations": 2,
+            "reason": "writer_backpressure",
+        },
+        {
+            "layer": 7,
+            "map_generation": 1,
+            "sample_window": {"step_begin": 4, "step_end": 4},
+            "dropped_iterations": 1,
+            "reason": "writer_backpressure",
+        },
+        {
+            "layer": 7,
+            "map_generation": 2,
+            "sample_window": {"step_begin": 5, "step_end": 5},
+            "dropped_iterations": 1,
+            "reason": "writer_backpressure",
+        },
+    ]
+
+
+def test_reporter_emits_drop_detail_when_map_snapshot_is_unavailable(tmp_path):
+    reporter = ExpertLoadReporter(
+        ExpertLoadStatsConfig(enabled=True, trace_output_dir=str(tmp_path)),
+        [3],
+        2,
+        {"dp_rank": 0},
+    )
+    counts = np.array([[1, 0]], dtype=np.int64)
+    records = reporter.consume(counts, counts[None], [9], 9, 0, False, [[2]], [], {})
+
+    dropped = [r for r in records if r["event"] == "vllm.expert_load.trace_dropped"]
+    assert dropped == [
+        {
+            "event": "vllm.expert_load.trace_dropped",
+            "model_role": "target",
+            "expert_identity": "physical",
+            "dp_rank": 0,
+            "layer": 3,
+            "map_generation": 2,
+            "sample_window": {"step_begin": 9, "step_end": 9},
+            "dropped_iterations": 1,
+            "reason": "map_snapshot_unavailable",
+        }
+    ]
+    assert not any(r["event"] == "vllm.expert_load.iteration" for r in records)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_writer_backpressure_exports_drops_by_generation_and_window(tmp_path):
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=2,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    stats = ExpertLoadStats(
+        config,
+        [3],
+        2,
+        {"dp_rank": 0, "tp_rank": 0},
+        torch.device("cuda"),
+    )
+    stats.current = None
+    plan = _make_report_plan(2, config, trace_slot_available=False)
+    assert plan is not None
+
+    stats._queue_report(
+        2,
+        plan,
+        [[0], [1]],
+        [1],
+        {(0, 1): (1, 0)},
+    )
+    stats.close()
+
+    assert stats.reporter.path is not None
+    records = [
+        json.loads(line) for line in stats.reporter.path.read_text().splitlines()
+    ]
+    dropped = [r for r in records if r["event"] == "vllm.expert_load.trace_dropped"]
+    assert [
+        (r["map_generation"], r["sample_window"], r["dropped_iterations"])
+        for r in dropped
+    ] == [
+        (0, {"step_begin": 1, "step_end": 1}, 1),
+        (1, {"step_begin": 2, "step_end": 2}, 1),
+    ]
+    assert all(r["reason"] == "writer_backpressure" for r in dropped)
+    assert not any(r["event"] == "vllm.expert_load.iteration" for r in records)
 
 
 def test_slow_writer_slot_cannot_be_reused():
