@@ -259,6 +259,7 @@ def test_record_context_excludes_inactive_and_zero_token_calls(
     stats.active = active
     stats.recording_enabled = False
     stats.record_enabled = torch.tensor(False)
+    stats.shared_load_buffer = None
     stats.begin, stats.end = Mock(), Mock()
     execute = Mock(return_value="output")
     with stats.record(num_tokens):
