@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import threading
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,12 +217,22 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
         first, first[None], [1], 1, 0, False, generations, summary_generations, maps
     )
     records += reporter.consume(
-        second, second[None], [2], 2, 1, True, generations, summary_generations, maps
+        second,
+        second[None],
+        [2],
+        2,
+        1,
+        True,
+        generations,
+        summary_generations,
+        maps,
+        dropped_summary_intervals=2,
     )
     summaries = [r for r in records if r["event"] == "vllm.expert_load"]
     assert [r["counts"] for r in summaries] == [[0, 2, 1], [3, 0, 0]]
     assert summaries[0]["max_mean_ratio"] == 2.0
     assert summaries[0]["dropped_trace_iterations"] == 1
+    assert summaries[0]["dropped_summary_intervals"] == 2
     assert summaries[0]["map_generation"] == 0
     assert all("export_errors" not in record for record in records)
     map_record = next(
@@ -273,6 +284,46 @@ def test_slow_writer_slot_cannot_be_reused():
     assert stats.current is stats.slots[1]
     assert stats.current.iterations == []
     assert stats.slots[0].iterations == [9]
+
+
+def test_writer_backpressure_accounts_coalesced_summary_intervals(
+    monkeypatch, caplog_vllm
+):
+    stats = ExpertLoadStats(
+        ExpertLoadStatsConfig(enabled=True, log_interval=1),
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cuda"),
+    )
+    stats.active = True
+    writer_started = threading.Event()
+    release_writer = threading.Event()
+    original_write = stats.reporter.write
+    first_write = True
+
+    def slow_write(records, destination_rank_counts=None):
+        nonlocal first_write
+        if first_write:
+            first_write = False
+            writer_started.set()
+            assert release_writer.wait(timeout=30)
+        original_write(records, destination_rank_counts)
+
+    monkeypatch.setattr(stats.reporter, "write", slow_write)
+    try:
+        for step in range(1, 5):
+            stats.begin_step(1)
+            stats.counts.fill_(1)
+            stats.finish_step()
+            if step == 1:
+                assert writer_started.wait(timeout=30)
+    finally:
+        release_writer.set()
+        stats.close()
+
+    assert "Expert-load step 4" in caplog_vllm.text
+    assert "1 coalesced summary intervals" in caplog_vllm.text
 
 
 @pytest.mark.parametrize("operation", ["mkdir", "open"])

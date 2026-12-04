@@ -211,6 +211,7 @@ class ExpertLoadReporter:
         trace_generations: list[list[int]],
         summary_generations: list[int],
         maps: dict[tuple[int, int], tuple[int, ...]],
+        dropped_summary_intervals: int = 0,
     ) -> list[dict[str, Any]]:
         self.dropped += dropped
         records: list[dict[str, Any]] = []
@@ -258,6 +259,7 @@ class ExpertLoadReporter:
                     "max_mean_ratio": float(counts.max() / mean) if total else 0.0,
                     "unused_experts": int(np.count_nonzero(counts == 0)),
                     "dropped_trace_iterations": self.dropped,
+                    "dropped_summary_intervals": dropped_summary_intervals,
                     "dropped_map_rows": self.dropped_map_rows,
                 }
                 if has_map or self.path is None:
@@ -326,23 +328,26 @@ class ExpertLoadReporter:
                 logger.info(
                     "Expert-load step %d: %d layers, %d assignments, "
                     "destination-rank assignments %s, per-layer balancedness "
-                    "min/mean/max %.4f/%.4f/%.4f, %d dropped trace iterations, "
-                    "%d export errors.",
+                    "min/mean/max %.4f/%.4f/%.4f, %d coalesced summary intervals, "
+                    "%d dropped trace iterations, %d export errors.",
                     summaries[0]["step_end"],
                     len(summaries),
                     sum(r["assignments"] for r in summaries),
                     destination_rank_counts.sum(axis=0).tolist(),
                     *_balancedness_range(destination_rank_counts),
+                    summaries[0]["dropped_summary_intervals"],
                     summaries[0]["dropped_trace_iterations"],
                     self.export_errors,
                 )
             else:
                 logger.info(
                     "Expert-load step %d: %d layers, %d assignments, "
-                    "%d dropped trace iterations, %d export errors.",
+                    "%d coalesced summary intervals, %d dropped trace iterations, "
+                    "%d export errors.",
                     summaries[0]["step_end"],
                     len(summaries),
                     sum(r["assignments"] for r in summaries),
+                    summaries[0]["dropped_summary_intervals"],
                     summaries[0]["dropped_trace_iterations"],
                     self.export_errors,
                 )
@@ -358,6 +363,7 @@ class _ExportSlot:
     iterations: list[int] = field(default_factory=list)
     step_end: int = 0
     dropped: int = 0
+    dropped_summary_intervals: int = 0
     generations: list[list[int]] = field(default_factory=list)
     summary_generations: list[int] = field(default_factory=list)
     maps: dict[tuple[int, int], tuple[int, ...]] = field(default_factory=dict)
@@ -923,6 +929,7 @@ class ExpertLoadStats:
         self.pending_summary = torch.empty(shape, dtype=torch.int64, device=device)
         self.pending_summary_step: int | None = None
         self.pending_summary_dropped = 0
+        self.pending_summary_intervals = 0
         self.pending_summary_generations: list[int] = []
         self.pending_summary_maps: dict[tuple[int, int], tuple[int, ...]] = {}
         self.pending_report: _PendingReport | None = None
@@ -1318,6 +1325,8 @@ class ExpertLoadStats:
         self.dropped += _advance_trace_window(self.pending_trace_steps, effective_plan)
         slot = self.current
         if slot is None:
+            if self.pending_summary_step is not None:
+                self.pending_summary_intervals += 1
             self.pending_summary.copy_(payload[0])
             self.pending_summary_step = step_end
             self.pending_summary_dropped += self.dropped
@@ -1331,18 +1340,21 @@ class ExpertLoadStats:
             slot.device[0].copy_(self.pending_summary)
             slot.step_end = self.pending_summary_step
             slot.dropped = self.pending_summary_dropped
+            slot.dropped_summary_intervals = self.pending_summary_intervals
             slot.iterations = []
             slot.generations = []
             slot.summary_generations = self.pending_summary_generations
             slot.maps = self.pending_summary_maps
             self.pending_summary_step = None
             self.pending_summary_dropped = 0
+            self.pending_summary_intervals = 0
             self.pending_summary_generations = []
             self.pending_summary_maps = {}
         else:
             slot.device.copy_(payload)
             slot.step_end = step_end
             slot.dropped = self.dropped
+            slot.dropped_summary_intervals = 0
             slot.iterations = (
                 list(plan.trace_steps) if not effective_plan.drop_trace else []
             )
@@ -1385,6 +1397,7 @@ class ExpertLoadStats:
             slot.generations,
             slot.summary_generations,
             slot.maps,
+            slot.dropped_summary_intervals,
         )
         destination_rank_counts = None
         if self.ep_group is not None:
@@ -1433,6 +1446,7 @@ class ExpertLoadStats:
                 slot.device[0].copy_(self.pending_summary)
                 slot.step_end = self.pending_summary_step
                 slot.dropped = self.pending_summary_dropped
+                slot.dropped_summary_intervals = self.pending_summary_intervals
                 slot.iterations = []
                 slot.generations = []
                 slot.summary_generations = self.pending_summary_generations
