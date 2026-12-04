@@ -57,6 +57,11 @@ class FakeEplbState:
     ) -> None:
         self.add_model_calls.append((model, model_config, model_name))
 
+    def _update_layer_should_record(
+        self, *, log_stats: bool, stats_record: bool
+    ) -> None:
+        pass
+
     def step(
         self,
         is_dummy: bool,
@@ -124,6 +129,7 @@ def _make_runner(**overrides: Any) -> Any:
         post_forward=lambda *_, **__: None,
     )
     runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
+    runner.expert_load_stats = None
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
     runner.pooling_runner = None
     runner.execute_model_state = None

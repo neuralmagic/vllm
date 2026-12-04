@@ -235,10 +235,13 @@ def test_summary_logging_is_bounded_and_keeps_vectors_in_jsonl(tmp_path, caplog_
     assert "balancedness min/mean/max 1.0000/1.0000/1.0000" in caplog_vllm.text
     assert "counts" not in caplog_vllm.text
     assert reporter.path is not None
-    assert all(
-        json.loads(line)["counts"] == [1] * 64
+    summaries = [
+        json.loads(line)
         for line in reporter.path.read_text().splitlines()
-    )
+        if json.loads(line)["event"] == "vllm.expert_load"
+    ]
+    assert len(summaries) == 4
+    assert all(record["counts"] == [1] * 64 for record in summaries)
 
 
 @pytest.mark.parametrize(
@@ -254,6 +257,8 @@ def test_record_context_excludes_inactive_and_zero_token_calls(
 ):
     stats: Any = object.__new__(ExpertLoadStats)
     stats.active = active
+    stats.recording_enabled = False
+    stats.record_enabled = torch.tensor(False)
     stats.begin, stats.end = Mock(), Mock()
     execute = Mock(return_value="output")
     with stats.record(num_tokens):
@@ -264,6 +269,8 @@ def test_record_context_excludes_inactive_and_zero_token_calls(
 def test_failed_forward_disarms_recording():
     stats: Any = object.__new__(ExpertLoadStats)
     stats.active = True
+    stats.recording_enabled = False
+    stats.record_enabled = torch.tensor(False)
     stats.begin, stats.end = Mock(), Mock()
     stats.num_valid_tokens = torch.tensor(3)
     stats.counts = torch.ones((2, 3))
@@ -282,6 +289,7 @@ def test_activation_discards_warmup_counts_and_summary(monkeypatch):
     stats.counts = torch.ones((1, 64), dtype=torch.int64)
     stats.summary = torch.full_like(stats.counts, 9)
     stats.num_valid_tokens = torch.tensor(4)
+    stats.trace_history = None
     finish = Mock()
     monkeypatch.setattr(stats_module, "finish_expert_load_iteration", {(1,): finish})
     stats.warmup()

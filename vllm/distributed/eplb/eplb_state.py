@@ -650,17 +650,14 @@ class EplbState:
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
 
-        ep_size = get_ep_group().world_size
-        local_slots = model.num_local_physical_experts
         physical_slot_owners = None
-        if (
-            self.track_stats
-            and local_slots > 0
-            and local_slots * ep_size == model.num_physical_experts
-        ):
-            physical_slot_owners = tuple(
-                rank for rank in range(ep_size) for _ in range(local_slots)
-            )
+        if self.track_stats:
+            ep_size = get_ep_group().world_size
+            local_slots = model.num_local_physical_experts
+            if local_slots > 0 and local_slots * ep_size == model.num_physical_experts:
+                physical_slot_owners = tuple(
+                    rank for rank in range(ep_size) for _ in range(local_slots)
+                )
         initial_map_snapshots = None
         map_generations = None
         if self.map_snapshot_capacity > 1:
