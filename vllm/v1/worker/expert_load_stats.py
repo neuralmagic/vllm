@@ -364,6 +364,13 @@ class _ExportSlot:
 
 
 @dataclass
+class _ExpertLoadStatsReportGroup:
+    trackers: list[ExpertLoadStats]
+    layer_slices: list[tuple[int, int, int]]
+    payload: torch.Tensor | None
+
+
+@dataclass
 class _PendingReport:
     step_end: int
     plan: _ExpertLoadReportPlan
@@ -1445,23 +1452,33 @@ class ExpertLoadStatsGroup:
 
     def __init__(self, trackers: list[ExpertLoadStats]):
         self.trackers = trackers
-        self.report_payload: torch.Tensor | None = None
-        if len(trackers) > 1:
-            shapes = [tracker.report_snapshot.shape for tracker in trackers]
-            assert all(shape[0] == shapes[0][0] for shape in shapes)
-            self.layer_slices = []
-            layer_start = 0
-            for shape in shapes:
-                layer_end = layer_start + shape[1]
-                self.layer_slices.append((layer_start, layer_end, shape[2]))
-                layer_start = layer_end
-            self.report_payload = torch.zeros(
-                (shapes[0][0], layer_start, max(shape[2] for shape in shapes)),
-                dtype=torch.int64,
-                device=trackers[0].device,
+        trackers_by_group: dict[int, list[ExpertLoadStats]] = {}
+        for tracker in trackers:
+            ep_group = tracker.ep_group
+            device_group = getattr(ep_group, "device_group", None)
+            group_key = id(device_group if device_group is not None else ep_group)
+            trackers_by_group.setdefault(group_key, []).append(tracker)
+
+        self.report_groups: list[_ExpertLoadStatsReportGroup] = []
+        for group_trackers in trackers_by_group.values():
+            payload = None
+            layer_slices = []
+            if len(group_trackers) > 1:
+                shapes = [tracker.report_snapshot.shape for tracker in group_trackers]
+                assert all(shape[0] == shapes[0][0] for shape in shapes)
+                layer_start = 0
+                for shape in shapes:
+                    layer_end = layer_start + shape[1]
+                    layer_slices.append((layer_start, layer_end, shape[2]))
+                    layer_start = layer_end
+                payload = torch.zeros(
+                    (shapes[0][0], layer_start, max(shape[2] for shape in shapes)),
+                    dtype=torch.int64,
+                    device=group_trackers[0].device,
+                )
+            self.report_groups.append(
+                _ExpertLoadStatsReportGroup(group_trackers, layer_slices, payload)
             )
-        else:
-            self.layer_slices = []
 
     @property
     def active(self) -> bool:
@@ -1498,34 +1515,43 @@ class ExpertLoadStatsGroup:
                 history_step=history_step,
                 defer_report=True,
             )
-        pending = [tracker.pending_report for tracker in self.trackers]
-        if not any(report is not None for report in pending):
-            return
-        if any(report is None for report in pending):
-            raise RuntimeError("Expert-load model roles have diverged reporting steps")
-        assert self.report_payload is not None
-        self.report_payload.zero_()
-        for tracker, report, (layer_start, layer_end, experts) in zip(
-            self.trackers, pending, self.layer_slices
-        ):
-            if report is not None:
-                self.report_payload[:, layer_start:layer_end, :experts].copy_(
-                    tracker.report_snapshot
+        for report_group in self.report_groups:
+            trackers = report_group.trackers
+            pending = [tracker.pending_report for tracker in trackers]
+            if not any(report is not None for report in pending):
+                continue
+            if any(report is None for report in pending):
+                raise RuntimeError(
+                    "Expert-load model roles have diverged reporting steps"
                 )
-        ep_group = self.trackers[0].ep_group
-        is_leader = _reduce_to_ep_leader(self.report_payload, ep_group)
-        if is_leader:
-            for tracker, report, (layer_start, layer_end, experts) in zip(
-                self.trackers, pending, self.layer_slices
-            ):
-                if report is not None:
+            payload = report_group.payload
+            if payload is not None:
+                payload.zero_()
+                for tracker, (layer_start, layer_end, experts) in zip(
+                    trackers, report_group.layer_slices
+                ):
+                    payload[:, layer_start:layer_end, :experts].copy_(
+                        tracker.report_snapshot
+                    )
+            else:
+                payload = trackers[0].report_snapshot
+            is_leader = _reduce_to_ep_leader(payload, trackers[0].ep_group)
+            if is_leader:
+                for index, (tracker, report) in enumerate(zip(trackers, pending)):
+                    assert report is not None
+                    report_payload = payload
+                    if report_group.layer_slices:
+                        layer_start, layer_end, experts = report_group.layer_slices[
+                            index
+                        ]
+                        report_payload = payload[:, layer_start:layer_end, :experts]
                     tracker._queue_report(
                         report.step_end,
                         report.plan,
                         report.trace_generations,
                         report.summary_generations,
                         report.maps,
-                        payload=self.report_payload[:, layer_start:layer_end, :experts],
+                        payload=report_payload,
                         already_reduced=True,
                     )
         for tracker in self.trackers:

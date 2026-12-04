@@ -458,7 +458,7 @@ def test_ep_reduction_sums_source_owned_small_counts(monkeypatch):
     torch.testing.assert_close(payload, torch.tensor([[[1]], [[1]]]))
 
 
-def test_target_and_draft_reports_share_one_ep_collective(monkeypatch):
+def test_reports_reduce_once_per_distinct_ep_group(monkeypatch):
     from vllm.v1.worker import expert_load_stats as stats_module
 
     report = SimpleNamespace(
@@ -468,11 +468,14 @@ def test_target_and_draft_reports_share_one_ep_collective(monkeypatch):
         summary_generations=[],
         maps={},
     )
+    target_group = SimpleNamespace(device_group=object())
+    draft_group = SimpleNamespace(device_group=object())
     trackers = [
         SimpleNamespace(
             report_snapshot=torch.tensor([[[1, 2]], [[6, 7]]]),
             pending_report=report,
-            ep_group=object(),
+            ep_group=target_group,
+            device=torch.device("cpu"),
             finish_step=Mock(),
             _queue_report=Mock(),
         ),
@@ -481,23 +484,33 @@ def test_target_and_draft_reports_share_one_ep_collective(monkeypatch):
                 [[[3, 4, 5], [8, 9, 10]], [[0, 1, 2], [3, 4, 5]]]
             ),
             pending_report=report,
-            ep_group=object(),
+            ep_group=target_group,
+            device=torch.device("cpu"),
+            finish_step=Mock(),
+            _queue_report=Mock(),
+        ),
+        SimpleNamespace(
+            report_snapshot=torch.tensor([[[11, 12]], [[13, 14]]]),
+            pending_report=report,
+            ep_group=draft_group,
+            device=torch.device("cpu"),
             finish_step=Mock(),
             _queue_report=Mock(),
         ),
     ]
-    group = ExpertLoadStatsGroup.__new__(ExpertLoadStatsGroup)
-    group.trackers = trackers
-    group.layer_slices = [(0, 1, 2), (1, 3, 3)]
-    group.report_payload = torch.zeros((2, 3, 3), dtype=torch.int64)
+    group = ExpertLoadStatsGroup(trackers)
     reduce = Mock(return_value=True)
     monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
 
     group.finish_step()
 
-    reduce.assert_called_once()
+    assert reduce.call_count == 2
     torch.testing.assert_close(
         reduce.call_args.args[0],
+        trackers[2].report_snapshot,
+    )
+    torch.testing.assert_close(
+        reduce.call_args_list[0].args[0],
         torch.tensor(
             [
                 [[1, 2, 0], [3, 4, 5], [8, 9, 10]],
