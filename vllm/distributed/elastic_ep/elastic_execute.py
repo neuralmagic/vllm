@@ -454,6 +454,22 @@ class ElasticEPScalingExecutor:
         torch.accelerator.empty_cache()
         self._switch_to_fresh_graph_pool()
 
+    def _flush_expert_load_trace_for_topology(self) -> None:
+        stats = self.worker.model_runner.expert_load_stats
+        if stats is not None:
+            stats.flush_trace_window_for_topology(get_ep_group())
+
+    def _reinitialize_expert_load_stats_for_topology(
+        self, ep_group: GroupCoordinator
+    ) -> None:
+        model_runner = self.worker.model_runner
+        stats = model_runner.expert_load_stats
+        if stats is not None:
+            model_runner.expert_load_stats = stats.reinitialize_after_topology_change(
+                ep_group
+            )
+        model_runner.eplb.set_stats_owner(model_runner.expert_load_stats is not None)
+
     def _switch_to_fresh_graph_pool(self) -> None:
         # Libraries may keep capture-time tensors alive after their graphs are
         # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
@@ -496,6 +512,7 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
 
     def switch_and_prepare(self) -> tuple[GroupCoordinator | None, ...]:
+        old_ep_group = get_ep_group()
         if not self._can_reuse_fused_moe_kernel():
             self._release_cuda_graphs()
         retired_groups = _replace_active_groups(**pop_standby_groups())
@@ -587,6 +604,7 @@ class ElasticEPScalingExecutor:
         assert self._prepared_eplb_communicator is not None
         eplb_state.update_communicator(model_config, self._prepared_eplb_communicator)
         self._prepared_eplb_communicator = None
+        self._reinitialize_expert_load_stats_for_topology(old_ep_group)
 
         return retired_groups
 
@@ -625,11 +643,18 @@ class ElasticEPScalingExecutor:
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if is_existing_worker:
+            self._flush_expert_load_trace_for_topology()
             self.broadcast_expert_mapping()
             retired_groups = self.switch_and_prepare()
         else:
             mapping = self.receive_expert_mapping()
-            self.worker.model_runner.setup_eplb_from_mapping(mapping)
+            model_runner = self.worker.model_runner
+            model_runner.setup_eplb_from_mapping(mapping)
+            assert model_runner.eplb_state is not None
+            model_runner.eplb_state.reset_load_history_for_topology(
+                model_runner.model_config
+            )
+            self._reinitialize_expert_load_stats_for_topology(get_ep_group())
         if not self._can_reuse_fused_moe_kernel():
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
             self.warm_and_capture()
@@ -641,6 +666,7 @@ class ElasticEPScalingExecutor:
             self._start_group_cleanup(retired_groups)
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
+        self._flush_expert_load_trace_for_topology()
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
         if removing:
             self.switch_and_remove()

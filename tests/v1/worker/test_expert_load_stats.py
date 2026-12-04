@@ -575,6 +575,51 @@ def test_reports_reduce_once_per_distinct_ep_group(monkeypatch):
     )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=4,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    history = torch.tensor(
+        [[[0, 0, 0, 0]], [[1, 2, 0, 0]], [[0, 3, 0, 0]]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    stats = ExpertLoadStats(
+        config,
+        [12],
+        4,
+        {"dp_rank": 0, "tp_rank": 0},
+        torch.device("cuda"),
+        expert_counts=[4],
+        shared_trace_history=history,
+    )
+    stats.trace_step_to_row = {7: 1, 8: 2}
+    stats.trace_generations[1] = [0]
+    stats.trace_generations[2] = [0]
+    group = ExpertLoadStatsGroup([stats])
+
+    group.flush_trace_window_for_topology()
+    group.close()
+
+    assert stats.reporter.path is not None
+    records = [
+        json.loads(line) for line in stats.reporter.path.read_text().splitlines()
+    ]
+    assert [record["iteration"] for record in records if "iteration" in record] == [
+        7,
+        8,
+    ]
+    assert [record["counts"] for record in records if "iteration" in record] == [
+        [1, 2, 0, 0],
+        [0, 3, 0, 0],
+    ]
+    assert not any(record["event"] == "vllm.expert_load" for record in records)
+
+
 def test_writer_backpressure_drops_trace_detail_but_keeps_summary_plan():
     config = ExpertLoadStatsConfig(
         enabled=True, log_interval=10, window_size=4, trace_output_dir="unused"

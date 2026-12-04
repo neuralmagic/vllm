@@ -69,7 +69,7 @@ def _allocate_expert_load_buffers(
     num_layers: int,
     num_physical_experts: int,
     physical_expert_capacity: int,
-    window_size: int,
+    history_size: int,
     device: torch.device,
     *,
     elastic_ep: bool,
@@ -82,15 +82,24 @@ def _allocate_expert_load_buffers(
         assert physical_expert_capacity == num_physical_experts
     pass_size = num_layers * physical_expert_capacity
     storage = torch.zeros(
-        pass_size * (window_size + 1),
+        pass_size * (history_size + 1),
         dtype=torch.int32,
         device=device,
     )
     expert_load_pass = storage[:pass_size].view(num_layers, physical_expert_capacity)
     expert_load_window = storage[pass_size:].view(
-        window_size, num_layers, physical_expert_capacity
+        history_size, num_layers, physical_expert_capacity
     )
     return storage, expert_load_pass, expert_load_window
+
+
+def _eplb_policy_load_window(
+    expert_load_window: torch.Tensor, eligible: torch.Tensor
+) -> torch.Tensor:
+    assert expert_load_window.shape[0] == eligible.numel()
+    return expert_load_window * eligible.to(
+        device=expert_load_window.device, dtype=expert_load_window.dtype
+    ).view(-1, 1, 1)
 
 
 def _rank_load_imbalance(
@@ -415,6 +424,7 @@ class EplbState:
     ):
         self.parallel_config = parallel_config
         self.device = device
+        self.trace_window_size = trace_window_size
         self.map_snapshot_capacity = max(1, trace_window_size + 1)
         self.track_stats = track_stats
         self.model_states: dict[str, EplbModelState] = {}
@@ -425,12 +435,18 @@ class EplbState:
         self.policy_process: EplbPolicyProcess | None = None
         self.expert_load_window_step: int = 0
         """
-        Current step in the sliding window.
+        Current insertion position in the shared EPLB/stats history ring.
 
-        Different from `expert_rearrangement_step`, 
-        each EP rank may have its own `expert_load_window_step`.
+        Different from `expert_rearrangement_step`, each EP rank may have its
+        own insertion position.
         """
-        self.expert_load_window_size: int = 0
+        self.expert_load_window_size = parallel_config.eplb_config.window_size
+        self.expert_load_history_size = self.expert_load_window_size + trace_window_size
+        self.expert_load_policy_eligibility = (
+            torch.zeros(self.expert_load_history_size, dtype=torch.bool)
+            if trace_window_size
+            else None
+        )
         """
         Size of the expert load sliding window.
         This is a constant and is taken from the config.
@@ -627,7 +643,9 @@ class EplbState:
             .contiguous()
         )
 
-        self.expert_load_window_size = self.parallel_config.eplb_config.window_size
+        assert (
+            self.expert_load_window_size == self.parallel_config.eplb_config.window_size
+        )
         (
             expert_load_storage,
             expert_load_pass_buffer,
@@ -636,7 +654,7 @@ class EplbState:
             model.num_moe_layers,
             model.num_physical_experts,
             physical_expert_capacity,
-            self.expert_load_window_size,
+            self.expert_load_history_size,
             self.device,
             elastic_ep=self.parallel_config.enable_elastic_ep,
         )
@@ -817,20 +835,23 @@ class EplbState:
 
         # Update the expert load sliding window
         if not is_dummy:
-            should_record = (
-                self._should_record_current_step(log_stats=log_stats) or stats_trace
-            )
+            policy_record = self._should_record_current_step(log_stats=log_stats)
+            should_record = policy_record or stats_trace
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
                     ].copy_(eplb_model_state.expert_load_pass)
+                if should_record and self.expert_load_policy_eligibility is not None:
+                    self.expert_load_policy_eligibility[
+                        self.expert_load_window_step
+                    ] = policy_record
                 if should_record or stats_record:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
                 self.expert_load_window_step += 1
-                if self.expert_load_window_step >= self.expert_load_window_size:
+                if self.expert_load_window_step >= self.expert_load_history_size:
                     self.expert_load_window_step = 0
 
         # Step the expert rearrangement step
@@ -1038,14 +1059,21 @@ class EplbState:
                 )
                 continue
             expert_load_window = eplb_model_state.expert_load_window
+            policy_load_window = (
+                expert_load_window
+                if self.expert_load_policy_eligibility is None
+                else _eplb_policy_load_window(
+                    expert_load_window, self.expert_load_policy_eligibility
+                )
+            )
             physical_to_logical = eplb_model_state.physical_to_logical_map
             invalid_idx = eplb_model_state.model.num_logical_experts
             logical_expert_load_window = torch.zeros(
-                self.expert_load_window_size,
+                self.expert_load_history_size,
                 eplb_model_state.model.num_moe_layers,
                 invalid_idx + 1,
-                dtype=eplb_model_state.expert_load_window.dtype,
-                device=eplb_model_state.expert_load_window.device,
+                dtype=policy_load_window.dtype,
+                device=policy_load_window.device,
             )
             logical_expert_load_window.scatter_add_(
                 dim=-1,
@@ -1053,13 +1081,19 @@ class EplbState:
                     physical_to_logical < 0, invalid_idx
                 )
                 .unsqueeze(0)
-                .expand_as(expert_load_window)
+                .expand_as(policy_load_window)
                 .long(),
-                src=expert_load_window,
+                src=policy_load_window,
             )
 
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
             global_expert_load_windows.append(global_expert_load_window)
+        if (
+            not is_profile
+            and not use_last_expert_load
+            and self.expert_load_policy_eligibility is not None
+        ):
+            self.expert_load_policy_eligibility.zero_()
         # Perform all-reduce to get the expert load across all ranks for each model
         global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
 
@@ -1413,6 +1447,8 @@ class EplbState:
         assert window_buffer is not None
         window_buffer.zero_()
         self.expert_load_window_step = 0
+        if self.expert_load_policy_eligibility is not None:
+            self.expert_load_policy_eligibility.zero_()
         if (
             model_state.map_generations is not None
             and model_state.map_snapshots is not None

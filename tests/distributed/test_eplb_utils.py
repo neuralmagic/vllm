@@ -22,6 +22,7 @@ from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
     _allocate_expert_load_buffers,
+    _eplb_policy_load_window,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
@@ -134,6 +135,28 @@ def test_shared_load_storage_preserves_active_width_allocation_size():
     assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
 
 
+def test_shared_history_covers_policy_and_trace_windows():
+    no_trace_state = EplbState(ParallelConfig(), torch.device("cpu"))
+    state = EplbState(ParallelConfig(), torch.device("cpu"), trace_window_size=6)
+
+    assert no_trace_state.expert_load_policy_eligibility is None
+    assert state.expert_load_history_size == state.expert_load_window_size + 6
+    assert state.expert_load_policy_eligibility is not None
+    assert state.expert_load_policy_eligibility.numel() == (
+        state.expert_load_history_size
+    )
+
+
+def test_eplb_policy_window_excludes_stats_only_samples():
+    history = torch.tensor([[[1, 0]], [[2, 3]], [[4, 0]]], dtype=torch.int32)
+    policy_eligibility = torch.tensor([True, False, True])
+
+    torch.testing.assert_close(
+        _eplb_policy_load_window(history, policy_eligibility),
+        torch.tensor([[[1, 0]], [[0, 0]], [[4, 0]]], dtype=torch.int32),
+    )
+
+
 def test_elastic_eplb_history_shares_capacity_storage():
     num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
     storage, load_pass, load_window = _allocate_expert_load_buffers(
@@ -154,12 +177,14 @@ def test_elastic_eplb_history_shares_capacity_storage():
 
 
 def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
-    num_layers, old_size, new_size, capacity, window_size = 2, 4, 6, 8, 3
+    num_layers, old_size, new_size, capacity = 2, 4, 6, 8
+    policy_window_size, trace_window_size = 3, 2
+    history_size = policy_window_size + trace_window_size
     storage, load_pass_buffer, load_window_buffer = _allocate_expert_load_buffers(
         num_layers,
         old_size,
         capacity,
-        window_size,
+        history_size,
         torch.device("cpu"),
         elastic_ep=True,
     )
@@ -195,15 +220,20 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
         enable_eplb=True,
         enable_elastic_ep=True,
         eplb_config=EPLBConfig(
-            window_size=window_size,
+            window_size=policy_window_size,
             step_interval=8,
             use_async=False,
             communicator="torch_gloo",
         ),
     )
     model_state.model.num_physical_experts = old_size
-    state = EplbState(parallel_config, torch.device("cpu"), trace_window_size=3)
+    state = EplbState(
+        parallel_config, torch.device("cpu"), trace_window_size=trace_window_size
+    )
     state.expert_load_window_step = 2
+    assert state.expert_load_history_size == history_size
+    assert state.expert_load_policy_eligibility is not None
+    state.expert_load_policy_eligibility.fill_(True)
     model_config = _EplbTestModelConfig("elastic")
     state.model_states[hash_config_cached(model_config)] = model_state
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: _EplbTestGroup())
@@ -211,7 +241,11 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
     state.reconfigure_physical_expert_slots(model_config, new_size)
 
     assert model_state.expert_load_pass.shape == (num_layers, new_size)
-    assert model_state.expert_load_window.shape == (window_size, num_layers, new_size)
+    assert model_state.expert_load_window.shape == (
+        history_size,
+        num_layers,
+        new_size,
+    )
     assert (
         model_state.expert_load_pass.untyped_storage().data_ptr() == storage.data_ptr()
     )
@@ -230,6 +264,7 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
         {0: (3, 2, 1, 0, -1, -1)},
     ]
     assert state.expert_load_window_step == 0
+    assert not state.expert_load_policy_eligibility.any()
 
 
 def test_commit_eplb_maps_shape_change():
@@ -609,6 +644,10 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
     state = EplbState(ParallelConfig(), device)
     state.is_async = True
     state.expert_load_window_size = interval
+    state.expert_load_history_size = interval
+    state.expert_load_policy_eligibility = torch.ones(
+        interval, dtype=torch.bool, device=device
+    )
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
     state.model_states = {"m": model_state}

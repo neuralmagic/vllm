@@ -376,6 +376,7 @@ class _ExportSlot:
     step_end: int = 0
     dropped: int = 0
     dropped_summary_intervals: int = 0
+    report_summary: bool = True
     generations: list[list[int]] = field(default_factory=list)
     summary_generations: list[int] = field(default_factory=list)
     maps: dict[tuple[int, int], tuple[int, ...]] = field(default_factory=dict)
@@ -821,6 +822,8 @@ class ExpertLoadStats:
             model_role,
         )
         stats.ep_group = ep_group
+        stats.model = model
+        stats.vllm_config = vllm_config
         for index, module in enumerate(modules):
             if shared_counts[index] is not None:
                 continue
@@ -844,11 +847,10 @@ class ExpertLoadStats:
             return "Expert-load stats currently require CUDA"
         if (
             parallel.use_ubatching
-            or parallel.enable_elastic_ep
             or parallel.prefill_context_parallel_size > 1
             or parallel.decode_context_parallel_size > 1
         ):
-            return "Expert-load stats do not support ubatching, Elastic EP, or CP"
+            return "Expert-load stats do not support ubatching or CP"
         if not parallel.enable_expert_parallel:
             return "Expert-load stats require expert parallelism"
         if get_ep_group().world_size <= 1:
@@ -894,6 +896,9 @@ class ExpertLoadStats:
         self.config = config
         self.mode = mode
         self.legacy_eplb = legacy_eplb
+        self.model_role = model_role
+        self.model: torch.nn.Module | None = None
+        self.vllm_config: VllmConfig | None = None
         self.device = device
         self.active = False  # Activated only after compilation and startup warmup.
         self.recording_enabled = False
@@ -1357,6 +1362,7 @@ class ExpertLoadStats:
             slot.step_end = self.pending_summary_step
             slot.dropped = self.pending_summary_dropped
             slot.dropped_summary_intervals = self.pending_summary_intervals
+            slot.report_summary = True
             slot.iterations = []
             slot.generations = []
             slot.summary_generations = self.pending_summary_generations
@@ -1371,6 +1377,7 @@ class ExpertLoadStats:
             slot.step_end = step_end
             slot.dropped = self.dropped
             slot.dropped_summary_intervals = 0
+            slot.report_summary = plan.report_summary
             slot.iterations = (
                 list(plan.trace_steps) if not effective_plan.drop_trace else []
             )
@@ -1409,7 +1416,7 @@ class ExpertLoadStats:
             slot.iterations,
             slot.step_end,
             slot.dropped,
-            True,
+            slot.report_summary,
             slot.generations,
             slot.summary_generations,
             slot.maps,
@@ -1421,6 +1428,36 @@ class ExpertLoadStats:
                 summary, self.slot_owners, self.ep_group.world_size
             )
         self.reporter.write(records, destination_rank_counts)
+
+    def _drain_writer_for_topology(self) -> None:
+        for slot in self.slots:
+            if slot.future is not None:
+                slot.future.result()
+                slot.future = None
+        self._acquire()
+        if self.pending_summary_step is None:
+            return
+        assert self.current is not None
+        slot = self.current
+        slot.device[0].copy_(self.pending_summary)
+        slot.step_end = self.pending_summary_step
+        slot.dropped = self.pending_summary_dropped
+        slot.dropped_summary_intervals = self.pending_summary_intervals
+        slot.report_summary = True
+        slot.iterations = []
+        slot.generations = []
+        slot.summary_generations = self.pending_summary_generations
+        slot.maps = self.pending_summary_maps
+        self.pending_summary_step = None
+        self.pending_summary_dropped = 0
+        self.pending_summary_intervals = 0
+        self.pending_summary_generations = []
+        self.pending_summary_maps = {}
+        self._flush(slot)
+        assert slot.future is not None
+        slot.future.result()
+        slot.future = None
+        self._acquire()
 
     @contextmanager
     def record(
@@ -1463,6 +1500,7 @@ class ExpertLoadStats:
                 slot.step_end = self.pending_summary_step
                 slot.dropped = self.pending_summary_dropped
                 slot.dropped_summary_intervals = self.pending_summary_intervals
+                slot.report_summary = True
                 slot.iterations = []
                 slot.generations = []
                 slot.summary_generations = self.pending_summary_generations
@@ -1586,6 +1624,147 @@ class ExpertLoadStatsGroup:
                     )
         for tracker in self.trackers:
             tracker.pending_report = None
+
+    def flush_trace_window_for_topology(
+        self, ep_group: GroupCoordinator | None = None
+    ) -> None:
+        target_group = getattr(ep_group, "device_group", ep_group)
+        for report_group in self.report_groups:
+            trackers = report_group.trackers
+            group = trackers[0].ep_group
+            device_group = getattr(group, "device_group", group)
+            if ep_group is not None and device_group is not target_group:
+                continue
+            trace_trackers = [
+                tracker
+                for tracker in trackers
+                if tracker.config.trace_output_dir
+                and not tracker.legacy_eplb
+                and tracker.shared_trace_history is not None
+            ]
+            if not trace_trackers:
+                continue
+            for tracker in trackers:
+                tracker._drain_writer_for_topology()
+
+            trace_steps = [
+                tuple(sorted(tracker.trace_step_to_row)) for tracker in trace_trackers
+            ]
+            steps = trace_steps[0]
+            if any(steps != other for other in trace_steps[1:]):
+                logger.warning(
+                    "Dropping expert-load trace window before Elastic EP resize "
+                    "because model roles have diverged trace steps."
+                )
+                continue
+            if not steps:
+                continue
+
+            trace_generations_by_tracker: dict[int, list[list[int]]] = {}
+            for tracker in trackers:
+                tracker.report_snapshot.zero_()
+                if tracker not in trace_trackers:
+                    continue
+                generations_for_steps = []
+                assert tracker.trace_history is not None
+                for index, step in enumerate(steps):
+                    row = tracker.trace_step_to_row[step]
+                    generations = tracker.trace_generations[row]
+                    if generations is None:
+                        raise RuntimeError(
+                            "Missing expert-load map generation for trace row"
+                        )
+                    tracker.report_snapshot[index + 1].copy_(tracker.trace_history[row])
+                    generations_for_steps.append(generations)
+                trace_generations_by_tracker[id(tracker)] = generations_for_steps
+
+            payload = report_group.payload
+            if payload is not None:
+                payload.zero_()
+                for tracker, (layer_start, layer_end, experts) in zip(
+                    trackers, report_group.layer_slices
+                ):
+                    payload[:, layer_start:layer_end, :experts].copy_(
+                        tracker.report_snapshot
+                    )
+            else:
+                payload = trackers[0].report_snapshot
+            try:
+                is_leader = _reduce_to_ep_leader(payload, trackers[0].ep_group)
+            except Exception as exc:
+                logger.warning(
+                    "Dropping expert-load trace window before Elastic EP resize "
+                    "because the old EP group could not complete its final "
+                    "reduction: %s",
+                    exc,
+                )
+                is_leader = False
+            if is_leader:
+                for index, tracker in enumerate(trackers):
+                    if tracker not in trace_trackers:
+                        continue
+                    report_payload = payload
+                    if report_group.layer_slices:
+                        layer_start, layer_end, experts = report_group.layer_slices[
+                            index
+                        ]
+                        report_payload = payload[:, layer_start:layer_end, :experts]
+                    trace_generations = trace_generations_by_tracker[id(tracker)]
+                    summary_generations = tracker._current_map_generations()
+                    maps = tracker._capture_maps(trace_generations, summary_generations)
+                    discarded_steps = tracker.pending_trace_steps.difference(steps)
+                    tracker.dropped += len(discarded_steps)
+                    tracker.pending_trace_steps.difference_update(discarded_steps)
+                    tracker._queue_report(
+                        steps[-1],
+                        _ExpertLoadReportPlan(False, steps, False),
+                        trace_generations,
+                        summary_generations,
+                        maps,
+                        payload=report_payload,
+                        already_reduced=True,
+                    )
+            for tracker in trace_trackers:
+                tracker.trace_step_to_row.clear()
+                tracker.trace_generations = [None] * len(tracker.trace_generations)
+                tracker.pending_trace_steps.clear()
+
+    def reinitialize_after_topology_change(
+        self, ep_group: GroupCoordinator | None = None
+    ) -> ExpertLoadStatsGroup | None:
+        target_group = getattr(ep_group, "device_group", ep_group)
+        replacements: dict[int, list[ExpertLoadStats]] = {}
+        for tracker in self.trackers:
+            original = tracker
+            group = tracker.ep_group
+            device_group = getattr(group, "device_group", group)
+            if ep_group is not None and device_group is not target_group:
+                continue
+            if tracker.model is None or tracker.vllm_config is None:
+                raise RuntimeError(
+                    "Cannot rebuild expert-load stats without its model config"
+                )
+            was_active = tracker.active
+            vllm_config = tracker.vllm_config
+            model = tracker.model
+            device = tracker.device
+            model_role = tracker.model_role
+            tracker.close()
+            replacement = ExpertLoadStats.create(
+                vllm_config, model, device, model_role=model_role
+            )
+            if replacement is not None:
+                replacement.warmup()
+                replacement.active = was_active
+                replacements[id(original)] = [replacement]
+            else:
+                replacements[id(original)] = []
+        if not replacements:
+            return self
+        trackers = []
+        for tracker in self.trackers:
+            trackers.extend(replacements.get(id(tracker), [tracker]))
+        return ExpertLoadStatsGroup(trackers) if trackers else None
 
     def abort_step(self) -> None:
         for tracker in self.trackers:
