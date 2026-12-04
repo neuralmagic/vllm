@@ -1,7 +1,8 @@
 # Expert-load statistics
 
 Expert-load statistics count routed assignments by physical expert slot. They
-are an opt-in diagnostic and do not enable expert placement balancing.
+are an opt-in diagnostic and do not enable or change expert placement balancing.
+Counts represent assignment volume, not exact unique-token totals.
 
 ## Configuration
 
@@ -10,54 +11,77 @@ vllm serve MODEL --expert-load-stats-config \
   '{"enabled":true,"log_interval":1000,"window_size":100,"trace_output_dir":"./expert-load"}'
 ```
 
-The fields are:
-
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` | Enable physical-slot collection. |
-| `log_interval` | `1000` | Scheduler steps between interval summaries. |
-| `window_size` | `100` | Maximum trace samples in a bounded writer batch. |
-| `trace_output_dir` | `null` | Write JSONL trace and summary records to this directory. |
+| `enabled` | `false` | Enable physical-slot collection and balancedness reporting. |
+| `log_interval` | `1000` | Scheduler steps between reports. |
+| `window_size` | `100` | Number of scheduler steps retained for each trace report. |
+| `trace_output_dir` | `null` | Write trace and summary records as JSONL files in this directory. |
 
-The JSON form and dotted CLI form are supported. Python callers can pass
+The JSON and dotted CLI forms are supported. Python callers can pass
 `expert_load_stats_config` to `LLM` or `EngineArgs`.
 
-An omitted config preserves the legacy EPLB balancedness setting. An explicit
-empty config or `{"enabled":false}` disables statistics and takes precedence
-over the legacy flag. A trace directory by itself does not enable collection.
+When the config is omitted, `eplb_config.log_balancedness=true` enables the
+legacy balancedness report. An explicit config takes precedence: `{}` and
+`{"enabled":false}` both disable statistics, even when the legacy flag is set.
+A trace directory by itself does not enable collection. JSONL output requires
+`enabled=true` and a set `trace_output_dir`.
 
-## Physical slots and reporting
+## Collection and reports
 
-Each assignment is counted under the global physical slot selected for
-execution. Static placement uses the resolved expert map; EPLB uses the slot
-returned by its active map. The output includes per-layer count vectors and
-rank labels. Summary cadence follows scheduler steps, including zero-token
-steps. Summary-only collection arms the router counter on report steps; trace
-collection arms it for every step. With EPLB enabled, the collector reads the
-existing physical load pass; the router does not perform a second statistics
-count update.
+Each valid routed assignment is counted under the global physical slot selected
+for execution. Static placement uses its resolved physical map; with EPLB, the
+active EPLB map selects the slot. With EPLB enabled, statistics reuse the
+shared physical-load state and do not count the assignment a second time.
 
-Setting `trace_output_dir` writes bounded JSONL batches. Trace rows identify the
-scheduler step, layer, model role, and physical-slot count vector. Summary rows
-include assignment totals and max-to-mean load ratio. Writer backpressure drops
-trace samples while interval summaries continue. Shutdown drains batches that
-have already been accepted by the writer.
+After each `log_interval` post-warmup scheduler steps, the EP group reduces the
+latest-step counts to its reporting leader. The report includes assignment
+totals by destination EP rank and the minimum, mean, and maximum per-layer
+balancedness. Per-layer balancedness is mean destination-rank load divided by
+the maximum destination-rank load; zero-load layers report `0`. Target and
+eligible MoE draft models are reported separately. Zero-token scheduler steps
+advance the report clock with zero assignments.
 
-The current trace writer retains at most `window_size` samples in each pending
-batch. Reporting-window overlap, map-generation records, and per-slot map
-snapshots are not included in this implementation slice.
+Without `trace_output_dir`, collection reports summaries only. With tracing,
+the lookback ends at each report step and contains up to `window_size` steps,
+clipped at the first scheduler step. Overlapping trace reports intentionally
+repeat rows.
 
-## Support and limits
+## JSONL records
 
-Explicit collection currently requires CUDA, a MoE target with expert
-parallelism and EP size greater than one, and a non-monolithic `BaseRouter`
-path with a resolvable physical map. Unsupported explicit configurations fail
-during startup. Unsupported legacy configurations warn once and skip the new
-collector. Legacy EPLB logging remains available when the new config is
-omitted.
+The reporting leader writes a separate UUID-named file for each model role.
+File names include DP, TP, PP, and EP rank labels. A
+`vllm.expert_load.physical_to_logical_map` record identifies the logical expert
+at each physical slot for a map generation; unmapped slots are `null`. The map
+record appears before trace counts that use it.
 
-This implementation currently registers the target model. Draft-model
-registration, EP-group reductions and leader-only reporting,
-destination-rank balancedness, source-ownership providers for every supported
-backend, shared retained history, map-generation tracking, Elastic EP
-transitions, and the final per-slot JSONL schema are pending.
+Each `vllm.expert_load.iteration` record represents one physical slot in one
+layer and includes the scheduler iteration, scalar count, destination EP rank,
+map generation, trace-window bounds, backend, and whether the slot had zero
+load. `physical_slot_owners` in the map record gives the owner for each slot.
+The `vllm.expert_load` record contains per-layer latest-step totals and a count
+vector indexed by physical slot.
+
+The asynchronous writer is bounded and does not block inference. Under writer
+backpressure, trace rows can be dropped while the latest summary is retained or
+coalesced. `vllm.expert_load.trace_dropped` records identify the layer, map
+generation, affected step window, and whether the map snapshot was unavailable
+or writer backpressure dropped the detail. At most the active map and two old
+map generations are retained per layer.
+
+## Support and lifecycle
+
+Explicit collection currently requires CUDA, expert parallelism with EP size
+greater than one, and an all-to-all backend and physical map supported by EPLB.
+Collection is not supported with ubatching, context parallelism, LoRA, EC
+transfer, KV-sharing fast prefill, or adaptive verification. The `moonep` and
+`passthrough` all-to-all backends are unsupported. Unsupported explicit
+configurations fail during startup; unsupported legacy reporting warns once
+and skips the new collector.
+
+During Elastic EP resize, vLLM exports the available trace window using the old
+EP group and map, then resets history and the report clock for the new group.
+Graceful shutdown drains accepted writer output and performs a final trace
+reduction when the EP group is contained in one executor. Cross-DP groups skip
+that final reduction, so unreported counters and trace rows may be lost. Abrupt
+shutdown can also lose buffered output.
