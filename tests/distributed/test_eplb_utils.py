@@ -3,6 +3,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -82,9 +83,11 @@ def _make_model_state(
     log2phy: torch.Tensor,
     logcnt: torch.Tensor,
     phy2log_storage: torch.Tensor | None = None,
+    model: Any | None = None,
 ) -> EplbModelState:
     """Build a real EplbModelState for map-only tests."""
     loads = torch.zeros_like(phy2log)
+    load_window = loads.unsqueeze(0)
     return EplbModelState(
         physical_to_logical_map=phy2log,
         physical_to_logical_map_buffer=phy2log
@@ -94,18 +97,19 @@ def _make_model_state(
         logical_replica_count=logcnt,
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
-        expert_load_window=loads.unsqueeze(0),
+        expert_load_window=load_window,
         physical_slot_owners=None,
         map_generations=[0] * phy2log.shape[0],
         map_snapshots=[{0: tuple(row.tolist())} for row in phy2log],
         last_expert_load=logcnt,
         model_name="map-test",
-        model=torch.nn.Module(),
+        model=model or torch.nn.Module(),
         expert_buffer=[],
         rebalanced=False,
         eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
+        expert_load_window_buffer=load_window,
     )
 
 
@@ -130,7 +134,7 @@ def test_shared_load_storage_preserves_active_width_allocation_size():
     assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
 
 
-def test_elastic_eplb_history_uses_active_width():
+def test_elastic_eplb_history_shares_capacity_storage():
     num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
     storage, load_pass, load_window = _allocate_expert_load_buffers(
         num_layers,
@@ -141,12 +145,91 @@ def test_elastic_eplb_history_uses_active_width():
         elastic_ep=True,
     )
 
-    assert storage is None
+    assert storage is not None
     assert load_pass.shape == (num_layers, capacity)
-    assert load_window.shape == (window_size, num_layers, num_physical_experts)
-    assert load_pass.numel() + load_window.numel() == num_layers * (
-        capacity + window_size * num_physical_experts
+    assert load_window.shape == (window_size, num_layers, capacity)
+    assert storage.numel() == num_layers * capacity * (window_size + 1)
+    assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+    assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
+    num_layers, old_size, new_size, capacity, window_size = 2, 4, 6, 8, 3
+    storage, load_pass_buffer, load_window_buffer = _allocate_expert_load_buffers(
+        num_layers,
+        old_size,
+        capacity,
+        window_size,
+        torch.device("cpu"),
+        elastic_ep=True,
     )
+    assert storage is not None
+    load_pass_buffer.fill_(5)
+    load_window_buffer.fill_(7)
+
+    physical_to_logical_storage = torch.full(
+        (num_layers, capacity), -1, dtype=torch.long
+    )
+    physical_to_logical_storage[:, :old_size] = torch.tensor(
+        [[0, 1, 2, 3], [3, 2, 1, 0]]
+    )
+    model_state = _make_model_state(
+        phy2log=physical_to_logical_storage[:, :old_size],
+        phy2log_storage=physical_to_logical_storage,
+        log2phy=torch.full((num_layers, 4, 2), -1, dtype=torch.long),
+        logcnt=torch.zeros(num_layers, 4, dtype=torch.long),
+        model=_EplbTestModel(old_size, 0),
+    )
+    model_state.expert_load_storage = storage
+    model_state.expert_load_pass_buffer = load_pass_buffer
+    model_state.expert_load_pass = load_pass_buffer[:, :old_size]
+    model_state.expert_load_window_buffer = load_window_buffer
+    model_state.expert_load_window = load_window_buffer[:, :, :old_size]
+    model_state.physical_slot_owners = (0, 0, 1, 1)
+    model_state.map_generations = [2, 3]
+
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(
+            window_size=window_size,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    model_state.model.num_physical_experts = old_size
+    state = EplbState(parallel_config, torch.device("cpu"), trace_window_size=3)
+    state.expert_load_window_step = 2
+    model_config = _EplbTestModelConfig("elastic")
+    state.model_states[hash_config_cached(model_config)] = model_state
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: _EplbTestGroup())
+
+    state.reconfigure_physical_expert_slots(model_config, new_size)
+
+    assert model_state.expert_load_pass.shape == (num_layers, new_size)
+    assert model_state.expert_load_window.shape == (window_size, num_layers, new_size)
+    assert (
+        model_state.expert_load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+    )
+    assert (
+        model_state.expert_load_window.untyped_storage().data_ptr()
+        == storage.data_ptr()
+    )
+    assert not load_pass_buffer.any()
+    assert not load_window_buffer.any()
+    assert not model_state.expert_load_pass.any()
+    assert not model_state.expert_load_window.any()
+    assert model_state.physical_slot_owners == (0, 0, 0, 1, 1, 1)
+    assert model_state.map_generations == [0, 0]
+    assert model_state.map_snapshots == [
+        {0: (0, 1, 2, 3, -1, -1)},
+        {0: (3, 2, 1, 0, -1, -1)},
+    ]
+    assert state.expert_load_window_step == 0
 
 
 def test_commit_eplb_maps_shape_change():
@@ -354,6 +437,7 @@ class _TopologyEncodingPolicy(AbstractEplbPolicy):
 class _EplbTestGroup:
     def __init__(self):
         self.device_group = self
+        self.world_size = 2
 
     def rank(self) -> int:
         return 1

@@ -140,6 +140,18 @@ def _expert_load_layer_state(module: Any) -> Any:
     return getattr(module, "eplb_state", None)
 
 
+def _expert_load_trace_buffer(module: Any) -> torch.Tensor | None:
+    layer_state = _expert_load_layer_state(module)
+    if layer_state is None:
+        return None
+    buffer = getattr(layer_state, "expert_load_window_buffer", None)
+    return (
+        buffer
+        if buffer is not None
+        else getattr(layer_state, "expert_load_window", None)
+    )
+
+
 def _reduce_to_ep_leader(
     payload: torch.Tensor, ep_group: GroupCoordinator | None
 ) -> bool:
@@ -527,10 +539,7 @@ class ExpertLoadStats:
             getattr(_expert_load_layer_state(module), "expert_load_view", None)
             for module in modules
         ]
-        shared_trace_windows = [
-            getattr(_expert_load_layer_state(module), "expert_load_window", None)
-            for module in modules
-        ]
+        shared_trace_windows = [_expert_load_trace_buffer(module) for module in modules]
         shared_load_buffer = None
         shared_trace_history = None
         if any(shared is not None for shared in shared_counts):
@@ -643,10 +652,13 @@ class ExpertLoadStats:
             physical_maps.append(global_to_physical)
 
         def physical_expert_count(module: Any) -> int:
-            eplb_view = getattr(
-                _expert_load_layer_state(module), "expert_load_view", None
-            )
+            layer_state = _expert_load_layer_state(module)
+            eplb_view = getattr(layer_state, "expert_load_view", None)
             if eplb_view is not None:
+                if vllm_config.parallel_config.enable_elastic_ep:
+                    active_window = getattr(layer_state, "expert_load_window", None)
+                    assert active_window is not None
+                    return active_window.shape[-1]
                 return eplb_view.numel()
             global_to_physical = getattr(
                 getattr(module, "routed_experts", None),
@@ -788,10 +800,14 @@ class ExpertLoadStats:
             "pp_rank": get_pp_group().rank_in_group,
             "ep_rank": ep_group.rank_in_group,
         }
+        counter_width = max(
+            max(expert_counts),
+            shared_load_buffer.shape[1] if shared_load_buffer is not None else 0,
+        )
         stats = cls(
             config,
             layers,
-            max(expert_counts),
+            counter_width,
             ranks,
             device,
             expert_counts,

@@ -74,31 +74,21 @@ def _allocate_expert_load_buffers(
     *,
     elastic_ep: bool,
 ) -> tuple[
-    torch.Tensor | None,
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
 ]:
-    if elastic_ep:
-        expert_load_pass = torch.zeros(
-            (num_layers, physical_expert_capacity), dtype=torch.int32, device=device
-        )
-        expert_load_window = torch.zeros(
-            (window_size, num_layers, num_physical_experts),
-            dtype=torch.int32,
-            device=device,
-        )
-        return None, expert_load_pass, expert_load_window
-
-    assert physical_expert_capacity == num_physical_experts
-    pass_size = num_layers * num_physical_experts
+    if not elastic_ep:
+        assert physical_expert_capacity == num_physical_experts
+    pass_size = num_layers * physical_expert_capacity
     storage = torch.zeros(
         pass_size * (window_size + 1),
         dtype=torch.int32,
         device=device,
     )
-    expert_load_pass = storage[:pass_size].view(num_layers, num_physical_experts)
+    expert_load_pass = storage[:pass_size].view(num_layers, physical_expert_capacity)
     expert_load_window = storage[pass_size:].view(
-        window_size, num_layers, num_physical_experts
+        window_size, num_layers, physical_expert_capacity
     )
     return storage, expert_load_pass, expert_load_window
 
@@ -287,6 +277,8 @@ class EplbModelState:
     """
     expert_load_storage: torch.Tensor | None = None
     """Backing allocation for the pass counter and EPLB history views."""
+    expert_load_window_buffer: torch.Tensor | None = None
+    """Capacity-sized backing view for the EPLB history."""
     map_snapshot_capacity: int = 3
 
     def _commit_eplb_maps_for_layer(
@@ -639,7 +631,7 @@ class EplbState:
         (
             expert_load_storage,
             expert_load_pass_buffer,
-            expert_load_window,
+            expert_load_window_buffer,
         ) = _allocate_expert_load_buffers(
             model.num_moe_layers,
             model.num_physical_experts,
@@ -649,6 +641,9 @@ class EplbState:
             elastic_ep=self.parallel_config.enable_elastic_ep,
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
+        expert_load_window = expert_load_window_buffer[
+            :, :, : model.num_physical_experts
+        ]
 
         physical_slot_owners = None
         if self.track_stats:
@@ -696,6 +691,7 @@ class EplbState:
             physical_slot_owners,
             map_generations,
             initial_map_snapshots,
+            expert_load_window_buffer,
         )
 
         backend = self.parallel_config.eplb_config.communicator
@@ -725,6 +721,7 @@ class EplbState:
             expert_load_pass=expert_load_pass,
             expert_load_pass_buffer=expert_load_pass_buffer,
             expert_load_window=expert_load_window,
+            expert_load_window_buffer=expert_load_window_buffer,
             physical_slot_owners=physical_slot_owners,
             map_generations=map_generations,
             map_snapshots=initial_map_snapshots,
@@ -958,6 +955,7 @@ class EplbState:
         physical_slot_owners: tuple[int, ...] | None,
         map_generations: list[int] | None,
         map_snapshots: list[dict[int, tuple[int, ...]]] | None,
+        expert_load_window_buffer: torch.Tensor | None = None,
     ) -> None:
         """Propagate shared tensors to every `EplbLayerState`.
 
@@ -986,6 +984,11 @@ class EplbState:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
                 ls.expert_load_window = expert_load_window
+                ls.expert_load_window_buffer = (
+                    expert_load_window
+                    if expert_load_window_buffer is None
+                    else expert_load_window_buffer
+                )
                 ls.physical_slot_owners = physical_slot_owners
                 ls.map_generations = map_generations
                 ls.map_snapshots = map_snapshots
@@ -1385,7 +1388,7 @@ class EplbState:
         """
         model_state = self.model_states[hash_config_cached(model_config)]
         old_num_physical_experts = model_state.model.num_physical_experts
-        if model_state.expert_load_storage is not None:
+        if not self.parallel_config.enable_elastic_ep:
             assert num_physical_experts == old_num_physical_experts
         first_slot, last_slot = sorted((old_num_physical_experts, num_physical_experts))
         physical_to_logical_map_buffer = model_state.physical_to_logical_map_buffer
@@ -1398,11 +1401,32 @@ class EplbState:
             :, :num_physical_experts
         ]
         model_state.expert_load_pass = expert_load_pass_buffer[:, :num_physical_experts]
+        window_buffer = model_state.expert_load_window_buffer
+        assert window_buffer is not None
+        model_state.expert_load_window = window_buffer[:, :, :num_physical_experts]
+        self.reset_load_history_for_topology(model_config)
 
-        if model_state.expert_load_storage is None:
-            pad_size = num_physical_experts - model_state.expert_load_window.shape[-1]
-            model_state.expert_load_window = torch.nn.functional.pad(
-                model_state.expert_load_window, (0, pad_size)
+    def reset_load_history_for_topology(self, model_config: ModelConfig) -> None:
+        model_state = self.model_states[hash_config_cached(model_config)]
+        model_state.expert_load_pass_buffer.zero_()
+        window_buffer = model_state.expert_load_window_buffer
+        assert window_buffer is not None
+        window_buffer.zero_()
+        self.expert_load_window_step = 0
+        if (
+            model_state.map_generations is not None
+            and model_state.map_snapshots is not None
+        ):
+            for layer, mapping in enumerate(model_state.physical_to_logical_map):
+                model_state.map_generations[layer] = 0
+                model_state.map_snapshots[layer].clear()
+                model_state.map_snapshots[layer][0] = tuple(mapping.cpu().tolist())
+        if model_state.physical_slot_owners is not None:
+            ep_size = get_ep_group().world_size
+            assert model_state.physical_to_logical_map.shape[1] % ep_size == 0
+            slots_per_rank = model_state.physical_to_logical_map.shape[1] // ep_size
+            model_state.physical_slot_owners = tuple(
+                rank for rank in range(ep_size) for _ in range(slots_per_rank)
             )
 
     def create_communicator(
@@ -1431,6 +1455,7 @@ class EplbLayerState:
     logical_to_physical_map: torch.Tensor | None = None
     logical_replica_count: torch.Tensor | None = None
     expert_load_window: torch.Tensor | None = None
+    expert_load_window_buffer: torch.Tensor | None = None
     physical_slot_owners: tuple[int, ...] | None = None
     map_generations: list[int] | None = None
     map_snapshots: list[dict[int, tuple[int, ...]]] | None = None
