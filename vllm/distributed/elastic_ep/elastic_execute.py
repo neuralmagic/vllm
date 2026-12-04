@@ -457,7 +457,7 @@ class ElasticEPScalingExecutor:
     def _flush_expert_load_trace_for_topology(self) -> None:
         stats = self.worker.model_runner.expert_load_stats
         if stats is not None:
-            stats.flush_trace_window_for_topology(get_ep_group())
+            stats.flush_trace_window(get_ep_group())
 
     def _reinitialize_expert_load_stats_for_topology(
         self, ep_group: GroupCoordinator

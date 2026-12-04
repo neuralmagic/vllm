@@ -1625,8 +1625,11 @@ class ExpertLoadStatsGroup:
         for tracker in self.trackers:
             tracker.pending_report = None
 
-    def flush_trace_window_for_topology(
-        self, ep_group: GroupCoordinator | None = None
+    def flush_trace_window(
+        self,
+        ep_group: GroupCoordinator | None = None,
+        *,
+        local_only: bool = False,
     ) -> None:
         target_group = getattr(ep_group, "device_group", ep_group)
         for report_group in self.report_groups:
@@ -1634,6 +1637,12 @@ class ExpertLoadStatsGroup:
             group = trackers[0].ep_group
             device_group = getattr(group, "device_group", group)
             if ep_group is not None and device_group is not target_group:
+                continue
+            if local_only and any(
+                tracker.vllm_config is None
+                or tracker.vllm_config.parallel_config.data_parallel_size != 1
+                for tracker in trackers
+            ):
                 continue
             trace_trackers = [
                 tracker

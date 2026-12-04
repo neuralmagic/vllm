@@ -602,7 +602,7 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
     stats.trace_generations[2] = [0]
     group = ExpertLoadStatsGroup([stats])
 
-    group.flush_trace_window_for_topology()
+    group.flush_trace_window()
     group.close()
 
     assert stats.reporter.path is not None
@@ -618,6 +618,39 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
         [0, 3, 0, 0],
     ]
     assert not any(record["event"] == "vllm.expert_load" for record in records)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_shutdown_flush_skips_cross_dp_trace_group(tmp_path):
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=4,
+        window_size=1,
+        trace_output_dir=str(tmp_path),
+    )
+    history = torch.tensor([[[1, 2, 0, 0]]], dtype=torch.int32, device="cuda")
+    stats = ExpertLoadStats(
+        config,
+        [12],
+        4,
+        {"dp_rank": 0, "tp_rank": 0},
+        torch.device("cuda"),
+        expert_counts=[4],
+        shared_trace_history=history,
+    )
+    stats.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2)
+    )
+    stats.trace_step_to_row = {3: 0}
+    stats.trace_generations[0] = [0]
+    group = ExpertLoadStatsGroup([stats])
+
+    group.flush_trace_window(local_only=True)
+    group.close()
+
+    assert stats.trace_step_to_row == {3: 0}
+    assert stats.reporter.path is not None
+    assert not stats.reporter.path.exists()
 
 
 def test_writer_backpressure_drops_trace_detail_but_keeps_summary_plan():

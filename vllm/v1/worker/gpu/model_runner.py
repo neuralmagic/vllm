@@ -2656,6 +2656,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         if self.expert_load_stats is not None:
+            self.expert_load_stats.flush_trace_window(local_only=True)
             self.expert_load_stats.close()
             self.expert_load_stats = None
         torch.accelerator.synchronize()
