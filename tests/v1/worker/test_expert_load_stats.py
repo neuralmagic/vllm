@@ -207,7 +207,15 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
     config = ExpertLoadStatsConfig(
         enabled=True, trace_output_dir=str(tmp_path), log_interval=2
     )
-    reporter = ExpertLoadReporter(config, [3, 7], 3, {"dp_rank": 2, "tp_rank": 0})
+    reporter = ExpertLoadReporter(
+        config,
+        [3, 7],
+        3,
+        {"dp_rank": 2, "tp_rank": 0},
+        slot_owners=[np.array([0, 1, 0]), np.array([1, 0, 1])],
+        backend="test-backend",
+        ep_group_size=2,
+    )
     generations = [[0, 0]]
     summary_generations = [0, 0]
     maps = {(0, 0): (0, 1, 2), (1, 0): (2, 1, 0)}
@@ -240,22 +248,35 @@ def test_reporter_keeps_iteration_layers_separate_and_resets_summary(tmp_path):
         for i, record in enumerate(records)
         if record["event"] == "vllm.expert_load.physical_to_logical_map"
     )
-    first_count = next(
-        i
-        for i, record in enumerate(records)
-        if record["event"] == "vllm.expert_load.iteration"
-    )
+    assert records[map_record]["physical_slot_owners"] == [0, 1, 0]
+    trace_records = [
+        record for record in records if record["event"] == "vllm.expert_load.iteration"
+    ]
+    first_count = records.index(trace_records[0])
     assert map_record < first_count
     assert [
-        (r["iteration"], r["layer"])
-        for r in records
-        if r["event"] == "vllm.expert_load.iteration"
+        (r["iteration"], r["layer"], r["physical_slot"], r["count"])
+        for r in trace_records
     ] == [
-        (1, 3),
-        (1, 7),
-        (2, 3),
-        (2, 7),
+        (1, 3, 0, 1),
+        (1, 3, 1, 2),
+        (1, 3, 2, 0),
+        (1, 7, 0, 0),
+        (1, 7, 1, 1),
+        (1, 7, 2, 2),
+        (2, 3, 0, 0),
+        (2, 3, 1, 2),
+        (2, 3, 2, 1),
+        (2, 7, 0, 3),
+        (2, 7, 1, 0),
+        (2, 7, 2, 0),
     ]
+    assert trace_records[0]["destination_ep_rank"] == 0
+    assert trace_records[0]["placement_owner"] == {"kind": "ep_rank", "rank": 0}
+    assert trace_records[0]["sample_window"] == {"step_begin": 1, "step_end": 1}
+    assert trace_records[0]["backend"] == "test-backend"
+    assert trace_records[0]["ep_group_size"] == 2
+    assert trace_records[2]["zero_load"] is True
     reporter.write(records)
     assert reporter.written_maps == {(0, 0), (1, 0)}
     assert reporter.path is not None
@@ -609,13 +630,24 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
     records = [
         json.loads(line) for line in stats.reporter.path.read_text().splitlines()
     ]
-    assert [record["iteration"] for record in records if "iteration" in record] == [
-        7,
-        8,
-    ]
-    assert [record["counts"] for record in records if "iteration" in record] == [
-        [1, 2, 0, 0],
-        [0, 3, 0, 0],
+    trace_rows = [record for record in records if "iteration" in record]
+    assert [
+        (
+            record["iteration"],
+            record["physical_slot"],
+            record["count"],
+            record["sample_window"],
+        )
+        for record in trace_rows
+    ] == [
+        (7, 0, 1, {"step_begin": 7, "step_end": 8}),
+        (7, 1, 2, {"step_begin": 7, "step_end": 8}),
+        (7, 2, 0, {"step_begin": 7, "step_end": 8}),
+        (7, 3, 0, {"step_begin": 7, "step_end": 8}),
+        (8, 0, 0, {"step_begin": 7, "step_end": 8}),
+        (8, 1, 3, {"step_begin": 7, "step_end": 8}),
+        (8, 2, 0, {"step_begin": 7, "step_end": 8}),
+        (8, 3, 0, {"step_begin": 7, "step_end": 8}),
     ]
     assert not any(record["event"] == "vllm.expert_load" for record in records)
 
@@ -818,12 +850,24 @@ def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
         json.loads(line) for line in stats.reporter.path.read_text().splitlines()
     ]
     traces = [r for r in records if "iteration" in r]
-    assert [r["counts"] for r in traces] == [
+    expected = [
         [1, 1, 0] + [0] * 61,
         [1, 2, 3] + [0] * 61,
         [1, 2, 1] + [0] * 61,
         [3, 2, 3] + [0] * 61,
     ]
+    assert len(traces) == len(expected) * 64
+    assert [
+        [
+            next(
+                row["count"]
+                for row in traces
+                if row["iteration"] == step and row["physical_slot"] == slot
+            )
+            for slot in range(64)
+        ]
+        for step in range(1, len(expected) + 1)
+    ] == expected
     summary = [r for r in records if r["event"] == "vllm.expert_load"]
     assert [r["counts"] for r in summary] == [
         [1, 2, 3] + [0] * 61,

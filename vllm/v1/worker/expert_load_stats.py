@@ -191,15 +191,24 @@ class ExpertLoadReporter:
         ranks: dict[str, int],
         expert_counts: list[int] | None = None,
         model_role: str = "target",
+        slot_owners: list[np.ndarray] | None = None,
+        backend: str | None = None,
+        ep_group_size: int | None = None,
     ):
         self.config = config
         self.layers = layers
         self.expert_counts = expert_counts or [num_experts] * len(layers)
+        self.slot_owners = slot_owners or []
+        self.backend = backend
         self.labels = {
             "model_role": model_role,
             "expert_identity": "physical",
             **ranks,
         }
+        if backend is not None:
+            self.labels["backend"] = backend
+        if ep_group_size is not None:
+            self.labels["ep_group_size"] = ep_group_size
         self.counts = np.zeros((len(layers), num_experts), dtype=np.int64)
         self.dropped = 0
         self.export_errors = 0
@@ -227,6 +236,11 @@ class ExpertLoadReporter:
     ) -> list[dict[str, Any]]:
         self.dropped += dropped
         records: list[dict[str, Any]] = []
+        sample_window = (
+            {"step_begin": iterations[0], "step_end": iterations[-1]}
+            if iterations
+            else None
+        )
         for trace_idx, (iteration, trace) in enumerate(zip(iterations, traces)):
             generations = trace_generations[trace_idx]
             for index, (layer, counts) in enumerate(zip(self.layers, trace)):
@@ -236,17 +250,33 @@ class ExpertLoadReporter:
                     self.dropped_map_rows += 1
                     continue
                 counts = counts[: self.expert_counts[index]]
-                records.append(
-                    {
-                        "event": "vllm.expert_load.iteration",
-                        **self.labels,
-                        "iteration": iteration,
-                        "forward_index": 0,
-                        "layer": layer,
-                        "map_generation": generation,
-                        "counts": counts.tolist(),
-                    }
-                )
+                for physical_slot, count in enumerate(counts):
+                    owner = (
+                        int(self.slot_owners[index][physical_slot])
+                        if index < len(self.slot_owners)
+                        and physical_slot < len(self.slot_owners[index])
+                        else None
+                    )
+                    records.append(
+                        {
+                            "event": "vllm.expert_load.iteration",
+                            **self.labels,
+                            "iteration": iteration,
+                            "forward_index": 0,
+                            "layer": layer,
+                            "destination_ep_rank": owner,
+                            "physical_slot": physical_slot,
+                            "count": int(count),
+                            "placement_owner": (
+                                {"kind": "ep_rank", "rank": owner}
+                                if owner is not None
+                                else None
+                            ),
+                            "map_generation": generation,
+                            "sample_window": sample_window,
+                            "zero_load": not bool(count),
+                        }
+                    )
         if report_summary:
             self.counts[:] = summary
             for index, (layer, counts) in enumerate(zip(self.layers, self.counts)):
@@ -270,6 +300,7 @@ class ExpertLoadReporter:
                     "mean": mean,
                     "max_mean_ratio": float(counts.max() / mean) if total else 0.0,
                     "unused_experts": int(np.count_nonzero(counts == 0)),
+                    "zero_load": total == 0,
                     "dropped_trace_iterations": self.dropped,
                     "dropped_summary_intervals": dropped_summary_intervals,
                     "dropped_map_rows": self.dropped_map_rows,
@@ -306,6 +337,11 @@ class ExpertLoadReporter:
                     **self.labels,
                     "layer": layer,
                     "map_generation": generation,
+                    "physical_slot_owners": (
+                        [int(owner) for owner in self.slot_owners[index]]
+                        if index < len(self.slot_owners)
+                        else None
+                    ),
                     "physical_to_logical_map": [
                         value if value >= 0 else None for value in mapping
                     ],
@@ -820,6 +856,8 @@ class ExpertLoadStats:
             mode == "legacy" and vllm_config.parallel_config.enable_eplb,
             map_states,
             model_role,
+            backend=vllm_config.parallel_config.all2all_backend,
+            ep_group_size=ep_group.world_size,
         )
         stats.ep_group = ep_group
         stats.model = model
@@ -892,6 +930,8 @@ class ExpertLoadStats:
         legacy_eplb: bool = False,
         map_states: list[tuple[list[int] | None, int, Any]] | None = None,
         model_role: str = "target",
+        backend: str | None = None,
+        ep_group_size: int | None = None,
     ):
         self.config = config
         self.mode = mode
@@ -974,7 +1014,15 @@ class ExpertLoadStats:
             max_workers=1, thread_name_prefix="expert-load"
         )
         self.reporter = ExpertLoadReporter(
-            config, layers, num_experts, ranks, expert_counts, model_role
+            config,
+            layers,
+            num_experts,
+            ranks,
+            expert_counts,
+            model_role,
+            self.slot_owners,
+            backend,
+            ep_group_size,
         )
         self.closed = False
         if self.legacy_eplb:
