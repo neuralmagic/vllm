@@ -90,6 +90,76 @@ def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
     return DeepGemmMegaMoEExperts(vllm_config, **kwargs)
 
 
+def test_expert_load_stats_registers_mega_moe_shared_eplb_provider(monkeypatch):
+    from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.v1.worker import expert_load_stats as stats_module
+    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+
+    device = torch.device("cuda")
+    with device:
+        experts = _make_experts(
+            num_experts=4,
+            num_local_experts=2,
+            experts_start_idx=0,
+            num_logical_experts=4,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=128,
+            prefix="model.layers.0.moe.experts",
+        )
+        load_buffer = torch.zeros((1, 4), dtype=torch.int32, device=device)
+        experts.set_eplb_state(
+            0,
+            load_buffer,
+            torch.arange(4, device=device).view(1, 4, 1),
+            torch.ones((1, 4), dtype=torch.int64, device=device),
+        )
+        state = experts.eplb_state
+        state.expert_load_window = torch.zeros(
+            (2, 1, 4), dtype=torch.int32, device=device
+        )
+        state.physical_slot_owners = (0, 0, 1, 1)
+        state.map_generations = [0]
+        state.map_snapshots = [{0: (0, 1, 2, 3)}]
+
+    monkeypatch.setattr(ExpertLoadStats, "validate", lambda _: None)
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2)
+    for name, rank in (("get_tp_group", 0), ("get_pp_group", 0)):
+        monkeypatch.setattr(
+            stats_module, name, lambda rank=rank: SimpleNamespace(rank_in_group=rank)
+        )
+    monkeypatch.setattr(stats_module, "get_ep_group", lambda: ep_group)
+
+    registered: dict[str, list[int]] = {}
+
+    def capture_init(self, *args, **kwargs):
+        registered["layers"] = args[1]
+        self.shared_counts = args[6]
+        self.counts = args[7]
+
+    monkeypatch.setattr(ExpertLoadStats, "__init__", capture_init)
+    model = torch.nn.ModuleList([experts])
+    vllm_config = SimpleNamespace(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
+        parallel_config=SimpleNamespace(
+            eplb_config=SimpleNamespace(
+                log_balancedness=False, log_balancedness_interval=1
+            ),
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            enable_eplb=True,
+        ),
+    )
+
+    stats = ExpertLoadStats.create(vllm_config, model, device)
+
+    assert stats is not None
+    assert registered["layers"] == [0]
+    assert stats.counts is load_buffer
+    assert stats.shared_counts[0] is experts.eplb_state.expert_load_view
+
+
 def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     """Routed-experts capture sees logical ids; staging maps them with EPLB."""
     experts = DeepGemmMegaMoEExperts.__new__(DeepGemmMegaMoEExperts)

@@ -110,6 +110,36 @@ def _destination_rank_counts(
     return rank_counts
 
 
+def _resolved_static_physical_to_global(manager: Any) -> torch.Tensor:
+    routing_tables = manager.routing_tables
+    if routing_tables is not None:
+        return routing_tables[1]
+    return torch.arange(
+        manager.global_num_experts,
+        dtype=torch.int64,
+        device=manager.expert_map.device,
+    )
+
+
+def _static_slot_ownership(
+    local_expert_map: torch.Tensor,
+    physical_to_global: torch.Tensor,
+    ep_rank: int,
+    device: torch.device,
+) -> torch.Tensor:
+    is_local = (local_expert_map.to(device)[physical_to_global.to(device)] >= 0).to(
+        torch.int32
+    )
+    return torch.stack((is_local, is_local * (ep_rank + 1)))
+
+
+def _expert_load_layer_state(module: Any) -> Any:
+    router_state = getattr(getattr(module, "router", None), "eplb_state", None)
+    if router_state is not None:
+        return router_state
+    return getattr(module, "eplb_state", None)
+
+
 def _reduce_to_ep_leader(
     payload: torch.Tensor, ep_group: GroupCoordinator | None
 ) -> bool:
@@ -378,6 +408,9 @@ class ExpertLoadStats:
         config = stats_config or ExpertLoadStatsConfig(
             enabled=True, log_interval=legacy.log_balancedness_interval
         )
+        from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            DeepGemmMegaMoEExperts,
+        )
         from vllm.model_executor.layers.fused_moe.layer import MoERunner
         from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
             RoutedExpertsCaptureSource,
@@ -386,6 +419,33 @@ class ExpertLoadStats:
 
         modules = []
         for module in model.modules():
+            if isinstance(module, DeepGemmMegaMoEExperts):
+                if (
+                    vllm_config.parallel_config.tensor_parallel_size != 1
+                    or vllm_config.parallel_config.data_parallel_size != 1
+                ):
+                    reason = "MegaMoE expert-load stats currently require TP=1 and DP=1"
+                    if mode == "explicit":
+                        raise ValueError(reason)
+                    logger.warning_once(
+                        "Legacy expert balancedness reporting is unsupported here "
+                        "and will be skipped: %s",
+                        reason,
+                    )
+                    return None
+                layer_state = _expert_load_layer_state(module)
+                if layer_state is None or layer_state.expert_load_view is None:
+                    reason = "MegaMoE expert-load stats require active EPLB"
+                    if mode == "explicit":
+                        raise ValueError(reason)
+                    logger.warning_once(
+                        "Legacy expert balancedness reporting is unsupported here "
+                        "and will be skipped: %s",
+                        reason,
+                    )
+                    return None
+                modules.append(module)
+                continue
             if isinstance(module, RoutedExpertsCaptureSource):
                 reason = "Expert-load stats do not support custom MoE routers"
                 if mode == "explicit":
@@ -451,23 +511,17 @@ class ExpertLoadStats:
         layers = [module.layer_id for module in modules]
 
         shared_counts = [
-            getattr(
-                getattr(module.router, "eplb_state", None), "expert_load_view", None
-            )
+            getattr(_expert_load_layer_state(module), "expert_load_view", None)
             for module in modules
         ]
         shared_trace_windows = [
-            getattr(
-                getattr(module.router, "eplb_state", None),
-                "expert_load_window",
-                None,
-            )
+            getattr(_expert_load_layer_state(module), "expert_load_window", None)
             for module in modules
         ]
         shared_load_buffer = None
         shared_trace_history = None
         if any(shared is not None for shared in shared_counts):
-            layer_states = [module.router.eplb_state for module in modules]
+            layer_states = [_expert_load_layer_state(module) for module in modules]
             shared_buffers = [
                 getattr(layer_state, "expert_load_buffer", None)
                 for layer_state in layer_states
@@ -548,10 +602,7 @@ class ExpertLoadStats:
                 "expert_global_to_physical",
                 getattr(module, "expert_global_to_physical", None),
             )
-            if (
-                getattr(module.router, "eplb_state", None) is not None
-                and shared is None
-            ):
+            if _expert_load_layer_state(module) is not None and shared is None:
                 reason = "EPLB did not expose its physical load view"
                 if mode == "explicit":
                     raise ValueError(f"Expert-load stats require {reason.lower()}")
@@ -580,7 +631,7 @@ class ExpertLoadStats:
 
         def physical_expert_count(module: Any) -> int:
             eplb_view = getattr(
-                getattr(module.router, "eplb_state", None), "expert_load_view", None
+                _expert_load_layer_state(module), "expert_load_view", None
             )
             if eplb_view is not None:
                 return eplb_view.numel()
@@ -607,7 +658,7 @@ class ExpertLoadStats:
         ep_group = get_ep_group()
         slot_owners = []
         for module, expert_count, shared in zip(modules, expert_counts, shared_counts):
-            layer_state = getattr(module.router, "eplb_state", None)
+            layer_state = _expert_load_layer_state(module)
             owner_tensor = (
                 getattr(layer_state, "physical_slot_owners", None)
                 if shared is not None
@@ -627,7 +678,6 @@ class ExpertLoadStats:
                     getattr(module, "routed_experts", None), "expert_map_manager", None
                 )
                 local_map = getattr(manager, "expert_map", None)
-                tables = getattr(manager, "routing_tables", None)
                 if manager is None or local_map is None:
                     reason = "Cannot resolve static physical-slot owners"
                     if mode == "explicit":
@@ -637,15 +687,7 @@ class ExpertLoadStats:
                         reason,
                     )
                     return None
-                physical_to_global = (
-                    tables[1]
-                    if tables is not None
-                    else torch.arange(
-                        manager.global_num_experts,
-                        dtype=torch.int64,
-                        device=local_map.device,
-                    )
-                )
+                physical_to_global = _resolved_static_physical_to_global(manager)
                 if physical_to_global.numel() != expert_count:
                     reason = "Resolved physical map cannot be matched to its owner map"
                     if mode == "explicit":
@@ -655,14 +697,11 @@ class ExpertLoadStats:
                         reason,
                     )
                     return None
-                is_local = (
-                    local_map.to(device)[physical_to_global.to(device)] >= 0
-                ).to(torch.int32)
-                ownership = torch.stack(
-                    (
-                        is_local,
-                        is_local * (ep_group.rank_in_group + 1),
-                    )
+                ownership = _static_slot_ownership(
+                    local_map,
+                    physical_to_global,
+                    ep_group.rank_in_group,
+                    device,
                 )
                 torch.distributed.all_reduce(ownership, group=ep_group.device_group)
                 owner_counts, owner_values = ownership.cpu().tolist()
@@ -700,7 +739,7 @@ class ExpertLoadStats:
         for module, global_to_physical, shared in zip(
             modules, physical_maps, shared_counts
         ):
-            layer_state = getattr(module.router, "eplb_state", None)
+            layer_state = _expert_load_layer_state(module)
             if shared is not None:
                 assert layer_state is not None
                 layer_idx = layer_state.moe_layer_idx
@@ -754,9 +793,9 @@ class ExpertLoadStats:
         )
         stats.ep_group = ep_group
         for index, module in enumerate(modules):
-            assert isinstance(module.router, BaseRouter)
             if shared_counts[index] is not None:
                 continue
+            assert isinstance(module.router, BaseRouter)
             module.router.expert_load_stats = ExpertLoadLayer(
                 stats.counts[index, : expert_counts[index]],
                 stats.num_valid_tokens,

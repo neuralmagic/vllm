@@ -23,6 +23,8 @@ from vllm.distributed.expert_load import (
     finish_expert_load_iteration,
     owned_token_span,
 )
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.platforms import current_platform
 from vllm.v1.worker.expert_load_stats import (
     ExpertLoadReporter,
@@ -35,6 +37,8 @@ from vllm.v1.worker.expert_load_stats import (
     _make_report_plan,
     _reduce_to_ep_leader,
     _requires_sample,
+    _resolved_static_physical_to_global,
+    _static_slot_ownership,
     _trace_history_rows,
     _trace_window_steps,
 )
@@ -106,6 +110,90 @@ def test_uneven_dp_ownership_keeps_small_source_owned_counts():
     reduced_counts = np.sum(counts_by_dp, axis=0)
     np.testing.assert_array_equal(reduced_counts, [2, 1, 1, 2, 4])
     assert reduced_counts.min() == 1
+
+
+def test_allgather_round_robin_fallback_resolves_uneven_physical_owners():
+    managers = [
+        ExpertMapManager(
+            max_num_batched_tokens=8,
+            top_k=2,
+            global_num_experts=7,
+            num_redundant_experts=0,
+            num_expert_group=2,
+            moe_parallel_config=FusedMoEParallelConfig(
+                tp_size=1,
+                pcp_size=1,
+                dp_size=2,
+                ep_size=2,
+                tp_rank=0,
+                pcp_rank=0,
+                dp_rank=0,
+                ep_rank=rank,
+                sp_size=1,
+                use_ep=True,
+                all2all_backend="allgather_reducescatter",
+                enable_eplb=False,
+            ),
+            placement_strategy="round_robin",
+            enable_eplb=False,
+        )
+        for rank in range(2)
+    ]
+
+    assert all(manager.placement_strategy == "linear" for manager in managers)
+    assert all(manager.routing_tables is None for manager in managers)
+    physical_to_global = _resolved_static_physical_to_global(managers[0])
+    ownership = sum(
+        (
+            _static_slot_ownership(
+                manager.expert_map,
+                physical_to_global,
+                rank,
+                torch.device("cpu"),
+            )
+            for rank, manager in enumerate(managers)
+        ),
+        start=torch.zeros((2, 7), dtype=torch.int32),
+    )
+
+    torch.testing.assert_close(ownership[0], torch.ones(7, dtype=torch.int32))
+    torch.testing.assert_close(
+        ownership[1] - 1,
+        torch.tensor([0, 0, 0, 0, 1, 1, 1], dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "flashinfer_nvlink_one_sided",
+        "flashinfer_nvlink_two_sided",
+        "flashinfer_all2allv",
+    ],
+)
+def test_expert_load_stats_supports_flashinfer_nvlink_backends(monkeypatch, backend):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        stats_module, "get_ep_group", lambda: SimpleNamespace(world_size=2)
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            use_ubatching=False,
+            enable_elastic_ep=False,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=True,
+            all2all_backend=backend,
+        ),
+        lora_config=None,
+        ec_transfer_config=None,
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        speculative_config=None,
+    )
+
+    assert ExpertLoadStats.validate(config) is None
 
 
 def test_disabled_stats_do_not_construct_tracker(monkeypatch):
