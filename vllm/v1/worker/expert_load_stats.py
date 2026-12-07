@@ -58,6 +58,17 @@ def _trace_rows_for_steps(
     return [step_to_row.get(step) for step in trace_steps]
 
 
+def _trace_history_row(
+    history_size: int,
+    shared_history_step: int | None,
+    owner_history_row: int | None,
+) -> int:
+    row = owner_history_row if owner_history_row is not None else shared_history_step
+    if row is None:
+        raise RuntimeError("Missing expert-load trace history row")
+    return row % history_size
+
+
 def _copy_trace_rows(
     destination: torch.Tensor,
     history: torch.Tensor,
@@ -65,24 +76,44 @@ def _copy_trace_rows(
 ) -> None:
     if not rows:
         return
+    if (
+        destination.ndim != 3
+        or history.ndim != 3
+        or destination.shape[1] != history.shape[1]
+        or destination.shape[2] < history.shape[2]
+    ):
+        raise ValueError("Trace destination cannot hold the history rows")
     start_row = rows[0]
     if start_row is not None and all(
         row == (start_row + index) % history.shape[0] for index, row in enumerate(rows)
     ):
-        num_values = history[0].numel()
-        copy_expert_load_trace_window[(triton.cdiv(len(rows) * num_values, 256),)](
-            history,
-            destination[1],
-            len(rows),
-            start_row,
-            num_values,
-            history.shape[0],
-            256,
-        )
+        if destination[1].shape == history[0].shape:
+            num_values = history[0].numel()
+            copy_expert_load_trace_window[(triton.cdiv(len(rows) * num_values, 256),)](
+                history,
+                destination[1],
+                len(rows),
+                start_row,
+                num_values,
+                history.shape[0],
+                256,
+            )
+        else:
+            first_rows = min(len(rows), history.shape[0] - start_row)
+            destination[1 : 1 + first_rows, :, : history.shape[2]].copy_(
+                history[start_row : start_row + first_rows], non_blocking=True
+            )
+            remaining_rows = len(rows) - first_rows
+            if remaining_rows:
+                destination[
+                    1 + first_rows : 1 + len(rows), :, : history.shape[2]
+                ].copy_(history[:remaining_rows], non_blocking=True)
         return
     for index, row in enumerate(rows):
         if row is not None:
-            destination[index + 1].copy_(history[row])
+            destination[index + 1, :, : history.shape[2]].copy_(
+                history[row], non_blocking=True
+            )
 
 
 def _trace_drop_details(
@@ -224,6 +255,19 @@ def _destination_rank_counts(
     for layer, owners in enumerate(slot_owners):
         np.add.at(rank_counts[layer], owners, physical_counts[layer, : len(owners)])
     return rank_counts
+
+
+def _validate_eplb_trace_layout(
+    load_buffer: torch.Tensor,
+    active_width: int,
+    trace_history: torch.Tensor,
+) -> None:
+    if not 0 < active_width <= load_buffer.shape[1]:
+        raise ValueError("Active EPLB load width exceeds its pass buffer")
+    if trace_history.shape[1:] != (load_buffer.shape[0], active_width):
+        raise ValueError(
+            "Expert-load trace history does not match the active load width"
+        )
 
 
 def _resolved_static_physical_to_global(manager: Any) -> torch.Tensor:
@@ -805,7 +849,8 @@ class ExpertLoadStats:
                     and (
                         shared_trace_history is None
                         or shared_trace_history.ndim != 3
-                        or shared_trace_history.shape[1:] != shared_load_buffer.shape
+                        or shared_trace_history.shape[1] != shared_load_buffer.shape[0]
+                        or shared_trace_history.shape[2] > shared_load_buffer.shape[1]
                     )
                 )
                 or any(
@@ -911,6 +956,11 @@ class ExpertLoadStats:
         if min(expert_counts) <= 0:
             raise ValueError("Expert-load stats require physical expert slots")
         eplb_shared_load_buffer = shared_load_buffer is not None
+        if eplb_shared_load_buffer and shared_trace_history is not None:
+            assert shared_load_buffer is not None
+            _validate_eplb_trace_layout(
+                shared_load_buffer, max(expert_counts), shared_trace_history
+            )
         load_state = load_state_owner if eplb_shared_load_buffer else None
         load_model_state = None
         if shared_load_buffer is None:
@@ -1558,18 +1608,9 @@ class ExpertLoadStats:
             history_size = trace_history.shape[0]
         if trace_sample:
             if self.shared_trace_history is not None:
-                if history_step is None:
-                    if self.eplb_shared_load_buffer:
-                        raise RuntimeError(
-                            "Missing EPLB history index for expert-load trace"
-                        )
-                    if owner_history_row is None:
-                        raise RuntimeError(
-                            "Missing owner history row for expert-load trace"
-                        )
-                    history_row = owner_history_row
-                else:
-                    history_row = history_step % history_size
+                history_row = _trace_history_row(
+                    history_size, history_step, owner_history_row
+                )
             else:
                 history_row = (step - 1) % history_size
             if self.load_state is None:

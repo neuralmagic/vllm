@@ -2013,6 +2013,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # The paired dummy advances EPLB's collective clock.
                     finish_eplb_step(
                         self,
+                        skip_policy_recording=True,
                         advance_eplb=False,
                         defer_stats_report=paired_dp_dummy,
                     )
@@ -2075,7 +2076,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             if not dummy_run and not is_profile:
-                finish_eplb_step(self, advance_eplb=False)
+                finish_eplb_step(
+                    self,
+                    skip_policy_recording=True,
+                    advance_eplb=False,
+                )
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None

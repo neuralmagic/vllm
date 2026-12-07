@@ -55,6 +55,7 @@ def finish_eplb_step(
     is_dummy: bool = False,
     is_profile: bool = False,
     skip_eplb: bool = False,
+    skip_policy_recording: bool = False,
     stats_scheduler_step: bool = False,
     advance_eplb: bool = True,
     defer_stats_report: bool = False,
@@ -65,6 +66,7 @@ def finish_eplb_step(
         is_dummy=is_dummy,
         is_profile=is_profile,
         skip_eplb=skip_eplb,
+        skip_policy_recording=skip_policy_recording,
         stats_scheduler_step=stats_scheduler_step,
     )
     if stats is not None and (not is_dummy or stats_scheduler_step):
@@ -284,12 +286,25 @@ class EPLBController:
         self.suppressed = suppressed
         self.refresh_recording_gate()
 
+    def _should_record_policy_sample(
+        self, *, skip_eplb: bool, skip_policy_recording: bool
+    ) -> bool:
+        return (
+            self.state is not None
+            and not skip_eplb
+            and not skip_policy_recording
+            and self.state._should_record_current_step(
+                log_stats=self.legacy_policy_recording
+            )
+        )
+
     def prepare_load_step(
         self,
         *,
         is_dummy: bool,
         is_profile: bool,
         skip_eplb: bool,
+        skip_policy_recording: bool = False,
         stats_scheduler_step: bool = False,
     ) -> int | None:
         self._load_step_prepared = False
@@ -321,8 +336,9 @@ class EPLBController:
             self.expert_load_state.clear_current()
             return None
 
-        policy_record = not skip_eplb and self.state._should_record_current_step(
-            log_stats=self.legacy_policy_recording
+        policy_record = self._should_record_policy_sample(
+            skip_eplb=skip_eplb,
+            skip_policy_recording=skip_policy_recording,
         )
         stats_trace = (
             self.stats_recording
@@ -335,7 +351,11 @@ class EPLBController:
         )
         self._load_step_prepared = True
         self._load_step_clear = (
-            skip_eplb or policy_record or stats_trace or self.stats_recording
+            skip_eplb
+            or skip_policy_recording
+            or policy_record
+            or stats_trace
+            or self.stats_recording
         )
         return history_step
 

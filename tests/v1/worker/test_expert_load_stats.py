@@ -45,9 +45,11 @@ from vllm.v1.worker.expert_load_stats import (
     _resolved_static_physical_to_global,
     _static_slot_ownership,
     _trace_drop_details,
+    _trace_history_row,
     _trace_history_rows,
     _trace_rows_for_steps,
     _trace_window_steps,
+    _validate_eplb_trace_layout,
 )
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
 
@@ -159,6 +161,51 @@ def test_policy_history_survives_trace_only_steps_until_replaced():
     assert sorted(model_state.history[policy_rows, 0, 0].tolist()) == [4, 5]
 
 
+def test_zero_token_step_keeps_zero_trace_out_of_policy_window():
+    device = torch.device("cpu")
+    parallel_config = ParallelConfig(
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        tensor_parallel_size=2,
+        eplb_config=EPLBConfig(window_size=2),
+    )
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, window_size=2, trace_output_dir="unused"
+    )
+    owner = ExpertLoadState(
+        device, history_size=4, policy_window_size=2, trace_window_size=2
+    )
+    model_state = owner.add_model(num_layers=1, active_width=1)
+    controller = EPLBController(parallel_config, device, stats_config)
+    controller.prepare_load(owner)
+    assert controller.state is not None
+    controller.state.expert_rearrangement_step_interval = 2
+
+    for value in (5, 7):
+        model_state.current.fill_(value)
+        controller.state.commit_load_step(policy_record=True, stats_trace=False)
+
+    model_state.current.zero_()
+    assert controller._should_record_policy_sample(
+        skip_eplb=False, skip_policy_recording=False
+    )
+    assert not controller._should_record_policy_sample(
+        skip_eplb=False, skip_policy_recording=True
+    )
+    row = controller.state.commit_load_step(policy_record=False, stats_trace=True)
+
+    assert row == 2
+    assert controller.state.expert_load_state.policy_eligibility is not None
+    policy_rows = (
+        controller.state.expert_load_state.policy_eligibility.nonzero()
+        .flatten()
+        .tolist()
+    )
+    assert policy_rows == [0, 1]
+    assert model_state.history is not None
+    assert not model_state.history[row].any()
+
+
 def test_suppressed_controller_clears_pass_without_committing():
     owner = ExpertLoadState(torch.device("cpu"), history_size=2)
     model_state = owner.add_model(num_layers=1, active_width=2)
@@ -223,6 +270,43 @@ def test_uneven_dp_ownership_keeps_small_source_owned_counts():
     reduced_counts = np.sum(counts_by_dp, axis=0)
     np.testing.assert_array_equal(reduced_counts, [2, 1, 1, 2, 4])
     assert reduced_counts.min() == 1
+
+
+def test_uneven_dp_ownership_reports_destination_rank_balancedness():
+    routing_rows = np.array(
+        [
+            [[0, 3], [1, 3], [2, 4], [0, 4], [4, 4]],
+            [[0, 1], [3, 4], [3, 3], [3, 4], [1, 2]],
+        ]
+    )
+    dp_sizes = [2, 3]
+    local_sizes = [1, 1, 2, 1]
+    source_counts = []
+    for dp_rank in range(len(dp_sizes)):
+        start, end, _ = owned_token_span(
+            routing_rows.shape[1], dp_rank, 0, 1, True, dp_sizes, local_sizes
+        )
+        source_counts.append(
+            np.stack(
+                [
+                    np.bincount(rows[start:end].reshape(-1), minlength=5)
+                    for rows in routing_rows
+                ]
+            )
+        )
+
+    np.testing.assert_array_equal(
+        source_counts,
+        [
+            [[1, 1, 0, 2, 0], [1, 1, 0, 1, 1]],
+            [[1, 0, 1, 0, 4], [0, 1, 1, 3, 1]],
+        ],
+    )
+    physical_counts = np.sum(source_counts, axis=0)
+    owners = [np.array([2, 0, 2, 1, 0]) for _ in routing_rows]
+    rank_counts = _destination_rank_counts(physical_counts, owners, 3)
+    np.testing.assert_array_equal(rank_counts, [[5, 2, 3], [4, 4, 2]])
+    np.testing.assert_allclose(_balancedness_range(rank_counts), (2 / 3, 3 / 4, 5 / 6))
 
 
 def test_allgather_round_robin_fallback_resolves_uneven_physical_owners():
@@ -798,6 +882,40 @@ def test_trace_rows_keep_fixed_offsets_when_a_local_step_is_missing():
         destination,
         torch.tensor([[[0, 0]], [[3, 4]], [[0, 0]], [[1, 2]], [[0, 0]]]),
     )
+
+
+def test_elastic_trace_uses_active_width_with_spare_pass_capacity():
+    load_buffer = torch.zeros((2, 8), dtype=torch.int32)
+    history = torch.arange(24, dtype=torch.int32).view(2, 2, 6)
+
+    _validate_eplb_trace_layout(load_buffer, 6, history)
+
+    report = torch.zeros((3, 2, 8), dtype=torch.int32)
+    _copy_trace_rows(report, history, [1, 0])
+    torch.testing.assert_close(report[1, :, :6], history[1])
+    torch.testing.assert_close(report[2, :, :6], history[0])
+    assert not report[:, :, 6:].any()
+    with pytest.raises(ValueError, match="does not match the active load width"):
+        _validate_eplb_trace_layout(load_buffer, 6, history[:, :, :5])
+
+
+def test_draft_trace_prefers_its_own_history_row():
+    target = ExpertLoadState(torch.device("cpu"), 4, policy_window_size=4)
+    target.add_model(1, 1)
+    for _ in range(4):
+        target_row = target.commit_step(
+            policy_record=True, trace_record=False, clear_current=True
+        )
+
+    draft = ExpertLoadState(torch.device("cpu"), 2, trace_window_size=2)
+    draft.add_model(1, 1)
+    draft_row = draft.commit_step(
+        policy_record=False, trace_record=True, clear_current=True
+    )
+
+    assert target_row == 3 and draft_row == 0
+    assert _trace_history_row(2, target_row, draft_row) == 0
+    assert _trace_history_row(2, target_row, None) == 1
 
 
 def test_destination_rank_loads_follow_resolved_noncontiguous_owners():
