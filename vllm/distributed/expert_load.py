@@ -127,10 +127,11 @@ class ExpertLoadState:
     ) -> int | None:
         row = None
         if (policy_record or trace_record) and self.history_size:
-            if (
+            policy_capacity = min(self.policy_window_size, self.history_size)
+            while (
                 policy_record
-                and self.policy_window_size
-                and len(self._policy_rows) == self.policy_window_size
+                and policy_capacity
+                and len(self._policy_rows) >= (policy_capacity)
             ):
                 expired_row = self._policy_rows.popleft()
                 self._policy_claims.remove(expired_row)

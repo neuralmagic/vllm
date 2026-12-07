@@ -694,10 +694,12 @@ def test_activation_discards_warmup_counts_and_summary(monkeypatch):
     stats.summary = torch.full_like(stats.counts, 9)
     stats.num_valid_tokens = torch.tensor(4)
     stats.trace_history = None
+    stats.shared_load_buffer = None
+    stats.load_state = None
     finish = Mock()
     monkeypatch.setattr(stats_module, "finish_expert_load_iteration", {(1,): finish})
     stats.warmup()
-    finish.assert_called_once()
+    assert [call.kwargs["LATEST"] for call in finish.call_args_list] == [False, True]
     assert not stats.counts.any() and not stats.summary.any()
     assert stats.num_valid_tokens.item() == 0
 
@@ -761,6 +763,7 @@ def test_owner_backed_trace_finishes_without_a_standalone_destination(
         load_model_state=model_state,
         eplb_shared_load_buffer=eplb_shares_owner,
     )
+    stats.warmup()
     history_step = (
         owner.commit_step(policy_record=False, trace_record=True, clear_current=False)
         if eplb_shares_owner
