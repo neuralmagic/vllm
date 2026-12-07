@@ -8,6 +8,115 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+@dataclass
+class ExpertLoadModelState:
+    storage: torch.Tensor
+    current_buffer: torch.Tensor
+    current: torch.Tensor
+    history_buffer: torch.Tensor | None
+    history: torch.Tensor | None
+    active_width: int
+
+
+class ExpertLoadState:
+    """Own expert-load pass counters and their shared rolling history."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        history_size: int,
+        *,
+        policy_window_size: int = 0,
+    ):
+        self.device = device
+        self.history_size = history_size
+        self.history_step = 0
+        self.policy_eligibility = (
+            torch.zeros(history_size, dtype=torch.bool)
+            if policy_window_size and history_size > policy_window_size
+            else None
+        )
+        self.models: list[ExpertLoadModelState] = []
+
+    def add_model(
+        self,
+        num_layers: int,
+        active_width: int,
+        capacity: int | None = None,
+    ) -> ExpertLoadModelState:
+        capacity = capacity or active_width
+        assert active_width <= capacity
+        current_size = num_layers * capacity
+        history_size = current_size * self.history_size
+        storage = torch.zeros(
+            current_size + history_size, dtype=torch.int32, device=self.device
+        )
+        current_buffer = storage[:current_size].view(num_layers, capacity)
+        history_buffer = (
+            storage[current_size:].view(self.history_size, num_layers, capacity)
+            if self.history_size
+            else None
+        )
+        model_state = ExpertLoadModelState(
+            storage=storage,
+            current_buffer=current_buffer,
+            current=current_buffer[:, :active_width],
+            history_buffer=history_buffer,
+            history=(
+                history_buffer[:, :, :active_width]
+                if history_buffer is not None
+                else None
+            ),
+            active_width=active_width,
+        )
+        self.models.append(model_state)
+        return model_state
+
+    def set_active_width(self, model_state: ExpertLoadModelState, width: int) -> None:
+        assert width <= model_state.current_buffer.shape[1]
+        model_state.current = model_state.current_buffer[:, :width]
+        model_state.history = (
+            model_state.history_buffer[:, :, :width]
+            if model_state.history_buffer is not None
+            else None
+        )
+        model_state.active_width = width
+
+    def commit_step(
+        self,
+        *,
+        policy_record: bool,
+        trace_record: bool,
+        clear_current: bool,
+    ) -> int | None:
+        row = None
+        if (policy_record or trace_record) and self.history_size:
+            row = self.history_step
+            for model_state in self.models:
+                assert model_state.history is not None
+                model_state.history[row].copy_(model_state.current)
+            if self.policy_eligibility is not None:
+                self.policy_eligibility[row] = policy_record
+            self.history_step = (row + 1) % self.history_size
+        if clear_current:
+            self.clear_current()
+        return row
+
+    def clear_current(self) -> None:
+        for model_state in self.models:
+            model_state.current.zero_()
+
+    def clear_model_current(self, model_state: ExpertLoadModelState) -> None:
+        model_state.current.zero_()
+
+    def reset(self) -> None:
+        for model_state in self.models:
+            model_state.storage.zero_()
+        if self.policy_eligibility is not None:
+            self.policy_eligibility.zero_()
+        self.history_step = 0
+
+
 def _is_capturing_or_compiling() -> bool:
     return (
         torch.compiler.is_compiling()

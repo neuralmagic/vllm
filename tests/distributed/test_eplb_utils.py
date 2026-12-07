@@ -21,7 +21,6 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
-    _allocate_expert_load_buffers,
     _eplb_policy_load_window,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
@@ -30,6 +29,7 @@ from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
 )
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -116,14 +116,12 @@ def _make_model_state(
 
 def test_shared_load_storage_preserves_active_width_allocation_size():
     num_layers, num_physical_experts, window_size = 3, 7, 11
-    storage, load_pass, load_window = _allocate_expert_load_buffers(
-        num_layers,
-        num_physical_experts,
-        num_physical_experts,
-        window_size,
-        torch.device("cpu"),
-        elastic_ep=False,
-    )
+    owner = ExpertLoadState(torch.device("cpu"), window_size)
+    model_state = owner.add_model(num_layers, num_physical_experts)
+    storage = model_state.storage
+    load_pass = model_state.current_buffer
+    load_window = model_state.history_buffer
+    assert load_window is not None
 
     assert storage is not None
     expected_numel = num_layers * num_physical_experts * (window_size + 1)
@@ -161,14 +159,12 @@ def test_eplb_policy_window_excludes_stats_only_samples():
 
 def test_elastic_eplb_history_shares_capacity_storage():
     num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
-    storage, load_pass, load_window = _allocate_expert_load_buffers(
-        num_layers,
-        num_physical_experts,
-        capacity,
-        window_size,
-        torch.device("cpu"),
-        elastic_ep=True,
-    )
+    owner = ExpertLoadState(torch.device("cpu"), window_size)
+    model_state = owner.add_model(num_layers, num_physical_experts, capacity)
+    storage = model_state.storage
+    load_pass = model_state.current_buffer
+    load_window = model_state.history_buffer
+    assert load_window is not None
 
     assert storage is not None
     assert load_pass.shape == (num_layers, capacity)
@@ -182,14 +178,14 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
     num_layers, old_size, new_size, capacity = 2, 4, 6, 8
     policy_window_size, trace_window_size = 3, 2
     history_size = policy_window_size + trace_window_size
-    storage, load_pass_buffer, load_window_buffer = _allocate_expert_load_buffers(
-        num_layers,
-        old_size,
-        capacity,
-        history_size,
-        torch.device("cpu"),
-        elastic_ep=True,
+    owner = ExpertLoadState(
+        torch.device("cpu"), history_size, policy_window_size=policy_window_size
     )
+    load_state = owner.add_model(num_layers, old_size, capacity)
+    storage = load_state.storage
+    load_pass_buffer = load_state.current_buffer
+    load_window_buffer = load_state.history_buffer
+    assert load_window_buffer is not None
     assert storage is not None
     load_pass_buffer.fill_(5)
     load_window_buffer.fill_(7)
@@ -208,6 +204,7 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
         model=_EplbTestModel(old_size, 0),
     )
     model_state.expert_load_storage = storage
+    model_state.expert_load_state = load_state
     model_state.expert_load_pass_buffer = load_pass_buffer
     model_state.expert_load_pass = load_pass_buffer[:, :old_size]
     model_state.expert_load_window_buffer = load_window_buffer
@@ -230,7 +227,10 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
     )
     model_state.model.num_physical_experts = old_size
     state = EplbState(
-        parallel_config, torch.device("cpu"), trace_window_size=trace_window_size
+        parallel_config,
+        torch.device("cpu"),
+        trace_window_size=trace_window_size,
+        expert_load_state=owner,
     )
     state.expert_load_window_step = 2
     assert state.expert_load_history_size == history_size

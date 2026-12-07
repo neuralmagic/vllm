@@ -20,6 +20,7 @@ from vllm.config.expert_load import (
 from vllm.distributed import expert_load as expert_load_module
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
+    ExpertLoadState,
     _record_expert_load,
     copy_expert_load_trace_window,
     finish_expert_load_iteration,
@@ -77,6 +78,45 @@ def test_stats_mode_preserves_omitted_and_explicit_semantics():
         resolve_expert_load_stats_mode(ExpertLoadStatsConfig(enabled=True), True)
         == "explicit"
     )
+
+
+def test_expert_load_state_owns_pass_and_history_lifecycle():
+    owner = ExpertLoadState(torch.device("cpu"), history_size=3, policy_window_size=2)
+    first = owner.add_model(num_layers=2, active_width=3, capacity=4)
+    second = owner.add_model(num_layers=1, active_width=2)
+    first.current.fill_(5)
+    second.current.fill_(7)
+
+    assert (
+        owner.commit_step(policy_record=False, trace_record=True, clear_current=True)
+        == 0
+    )
+    assert first.history is not None and second.history is not None
+    torch.testing.assert_close(
+        first.history[0], torch.full((2, 3), 5, dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        second.history[0], torch.full((1, 2), 7, dtype=torch.int32)
+    )
+    assert owner.policy_eligibility is not None
+    assert owner.policy_eligibility.tolist() == [False, False, False]
+    assert owner.history_step == 1
+    assert not first.current.any()
+    assert not second.current.any()
+
+    first.current.fill_(11)
+    assert (
+        owner.commit_step(policy_record=False, trace_record=False, clear_current=True)
+        is None
+    )
+    assert owner.history_step == 1
+    assert not first.current.any()
+
+    owner.reset()
+    assert owner.history_step == 0
+    assert not first.storage.any()
+    assert not second.storage.any()
+    assert not owner.policy_eligibility.any()
 
 
 @pytest.mark.parametrize(

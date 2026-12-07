@@ -46,6 +46,7 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -390,6 +391,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
             self.vllm_config.expert_load_stats_config,
         )
+        self.expert_load_state: ExpertLoadState | None = None
         self.expert_load_stats: ExpertLoadStatsGroup | None = None
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
@@ -423,7 +425,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         time_before_load = time.perf_counter()
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
-        self.eplb.prepare_load()
+        self.expert_load_state = ExpertLoadStats.create_state_owner(
+            self.vllm_config, self.device
+        )
+        self.eplb.prepare_load(self.expert_load_state)
         eplb_models_added = False
         with DeviceMemoryProfiler() as m:
             model_loader = get_model_loader(self.vllm_config.load_config)
@@ -593,7 +598,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
         stats_trackers = []
-        target_stats = ExpertLoadStats.create(self.vllm_config, self.model, self.device)
+        target_stats = ExpertLoadStats.create(
+            self.vllm_config,
+            self.model,
+            self.device,
+            load_state_owner=self.expert_load_state,
+        )
         if target_stats is not None:
             stats_trackers.append(target_stats)
 
@@ -632,6 +642,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             draft_model,
                             self.device,
                             model_role="draft",
+                            load_state_owner=self.expert_load_state,
                         )
                         if draft_stats is not None:
                             stats_trackers.append(draft_stats)
@@ -647,6 +658,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             draft_model,
                             self.device,
                             model_role="draft",
+                            load_state_owner=self.expert_load_state,
                         )
                     except ValueError as exc:
                         logger.warning_once(

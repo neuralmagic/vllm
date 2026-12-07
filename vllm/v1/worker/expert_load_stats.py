@@ -24,6 +24,8 @@ from vllm.config.expert_load import (
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
+    ExpertLoadModelState,
+    ExpertLoadState,
     copy_expert_load_trace_window,
     finish_expert_load_iteration,
 )
@@ -567,6 +569,35 @@ class ExpertLoadStats:
     a rolling device buffer; report snapshots are copied asynchronously.
     """
 
+    @staticmethod
+    def create_state_owner(
+        vllm_config: VllmConfig, device: torch.device
+    ) -> ExpertLoadState | None:
+        parallel = vllm_config.parallel_config
+        stats_config = vllm_config.expert_load_stats_config
+        mode = resolve_expert_load_stats_mode(
+            stats_config, parallel.eplb_config.log_balancedness
+        )
+        if parallel.enable_fault_tolerance and mode == "explicit":
+            raise ValueError(
+                "Expert-load reporting is not supported with fault tolerance"
+            )
+        if not parallel.enable_eplb:
+            return None
+        trace_window_size = (
+            stats_config.window_size
+            if mode != "disabled"
+            and stats_config is not None
+            and stats_config.trace_output_dir
+            else 0
+        )
+        policy_window_size = parallel.eplb_config.window_size
+        return ExpertLoadState(
+            device,
+            policy_window_size + trace_window_size,
+            policy_window_size=(policy_window_size if trace_window_size else 0),
+        )
+
     @classmethod
     def create(
         cls,
@@ -575,6 +606,7 @@ class ExpertLoadStats:
         device: torch.device,
         *,
         model_role: str = "target",
+        load_state_owner: ExpertLoadState | None = None,
     ) -> ExpertLoadStats | None:
         stats_config = vllm_config.expert_load_stats_config
         if stats_config is not None and not stats_config.enabled:
@@ -851,6 +883,16 @@ class ExpertLoadStats:
         expert_counts = [physical_expert_count(module) for module in modules]
         if min(expert_counts) <= 0:
             raise ValueError("Expert-load stats require physical expert slots")
+        eplb_shared_load_buffer = shared_load_buffer is not None
+        load_state = load_state_owner if eplb_shared_load_buffer else None
+        load_model_state = None
+        if shared_load_buffer is None:
+            load_state = ExpertLoadState(
+                device, config.window_size if config.trace_output_dir else 0
+            )
+            load_model_state = load_state.add_model(len(modules), max(expert_counts))
+            shared_load_buffer = load_model_state.current
+            shared_trace_history = load_model_state.history
         ep_group = get_ep_group()
         slot_owners = []
         for module, expert_count, shared in zip(modules, expert_counts, shared_counts):
@@ -1020,6 +1062,9 @@ class ExpertLoadStats:
             model_role,
             backend=vllm_config.parallel_config.all2all_backend,
             ep_group_size=ep_group.world_size,
+            load_state=load_state,
+            load_model_state=load_model_state,
+            eplb_shared_load_buffer=eplb_shared_load_buffer,
         )
         stats.ep_group = ep_group
         stats.model = model
@@ -1076,6 +1121,8 @@ class ExpertLoadStats:
     @staticmethod
     def validate(vllm_config: VllmConfig) -> str | None:
         parallel = vllm_config.parallel_config
+        if parallel.enable_fault_tolerance:
+            return "Expert-load reporting is not supported with fault tolerance"
         if not current_platform.is_cuda():
             return "Expert-load stats currently require CUDA"
         if (
@@ -1127,6 +1174,9 @@ class ExpertLoadStats:
         model_role: str = "target",
         backend: str | None = None,
         ep_group_size: int | None = None,
+        load_state: ExpertLoadState | None = None,
+        load_model_state: ExpertLoadModelState | None = None,
+        eplb_shared_load_buffer: bool = False,
     ):
         self.config = config
         self.mode = mode
@@ -1146,6 +1196,9 @@ class ExpertLoadStats:
         shape = (len(layers), num_experts)
         self.shared_load_buffer = shared_load_buffer
         self.shared_trace_history = shared_trace_history
+        self.load_state = load_state
+        self.load_model_state = load_model_state
+        self.eplb_shared_load_buffer = eplb_shared_load_buffer
         self.slot_owners = slot_owners or []
         self.map_states = map_states or [
             (None, 0, {0: tuple(range(count))})
@@ -1244,7 +1297,8 @@ class ExpertLoadStats:
                 + self.report_snapshot.nbytes
                 + (
                     self.trace_history.nbytes
-                    if self.trace_history is not None and shared_trace_history is None
+                    if self.trace_history is not None
+                    and not self.eplb_shared_load_buffer
                     else 0
                 )
                 + sum(slot.device.nbytes for slot in self.slots),
@@ -1360,6 +1414,14 @@ class ExpertLoadStats:
             if shared is not None:
                 shared.zero_()
 
+    def reset_trace_window(self) -> None:
+        self.trace_step_to_row.clear()
+        self.trace_generations = [None] * len(self.trace_generations)
+        self.pending_trace_steps.clear()
+        self.counts.zero_()
+        self.summary.zero_()
+        self.num_valid_tokens.zero_()
+
     def warmup(self) -> None:
         """Compile export kernels before the serving-time JIT guard is enabled."""
         self.num_valid_tokens.zero_()
@@ -1430,14 +1492,17 @@ class ExpertLoadStats:
         if trace_sample:
             if self.shared_trace_history is not None:
                 if history_step is None:
-                    raise RuntimeError(
-                        "Missing EPLB history index for expert-load trace"
-                    )
+                    if self.load_state is None:
+                        raise RuntimeError(
+                            "Missing EPLB history index for expert-load trace"
+                        )
+                    history_step = self.load_state.history_step
                 history_row = history_step % history_size
             else:
                 history_row = (step - 1) % history_size
-            assert trace_history is not None
-            trace_destination = trace_history[history_row]
+            if self.load_state is None:
+                assert trace_history is not None
+                trace_destination = trace_history[history_row]
         finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
             self.counts,
             self.summary,
@@ -1446,8 +1511,17 @@ class ExpertLoadStats:
             trace_sample,
             256,
             LATEST=report or trace,
-            CLEAR_COUNTS=self.shared_load_buffer is None or clear_shared,
+            CLEAR_COUNTS=(
+                self.shared_load_buffer is None
+                or (clear_shared and self.load_state is None)
+            ),
         )
+        if self.load_state is not None and not self.eplb_shared_load_buffer:
+            self.load_state.commit_step(
+                policy_record=False,
+                trace_record=trace_sample,
+                clear_current=True,
+            )
         self.num_valid_tokens.zero_()
         if trace_sample:
             self.trace_generations[history_row] = self.step_map_generations
@@ -2072,7 +2146,13 @@ class ExpertLoadStatsGroup:
             model_role = tracker.model_role
             tracker.close()
             replacement = ExpertLoadStats.create(
-                vllm_config, model, device, model_role=model_role
+                vllm_config,
+                model,
+                device,
+                model_role=model_role,
+                load_state_owner=(
+                    tracker.load_state if tracker.eplb_shared_load_buffer else None
+                ),
             )
             if replacement is not None:
                 replacement.warmup()
@@ -2090,6 +2170,10 @@ class ExpertLoadStatsGroup:
     def abort_step(self) -> None:
         for tracker in self.trackers:
             tracker.abort_step()
+
+    def reset_trace_window(self) -> None:
+        for tracker in self.trackers:
+            tracker.reset_trace_window()
 
     def warmup(self) -> None:
         for tracker in self.trackers:
