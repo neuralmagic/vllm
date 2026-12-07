@@ -65,6 +65,7 @@ def finish_eplb_step(
         is_dummy=is_dummy,
         is_profile=is_profile,
         skip_eplb=skip_eplb,
+        stats_scheduler_step=stats_scheduler_step,
     )
     if stats is not None and (not is_dummy or stats_scheduler_step):
         stats.finish_step(
@@ -83,8 +84,6 @@ def finish_eplb_step(
         and not skip_eplb
         and not defer_stats_report
     ):
-        if is_dummy:
-            eplb.state.expert_load_state.clear_current()
         stats.log_legacy_eplb(eplb.state)
     if skip_eplb:
         eplb.finish_load_step()
@@ -237,7 +236,8 @@ class EPLBController:
                 self.expert_load_state = ExpertLoadState(
                     self.device,
                     policy_window_size + trace_window_size,
-                    policy_window_size=(policy_window_size if trace_window_size else 0),
+                    policy_window_size=policy_window_size,
+                    trace_window_size=trace_window_size,
                 )
             self.state = EplbState(
                 self.parallel_config,
@@ -290,6 +290,7 @@ class EPLBController:
         is_dummy: bool,
         is_profile: bool,
         skip_eplb: bool,
+        stats_scheduler_step: bool = False,
     ) -> int | None:
         self._load_step_prepared = False
         self._load_step_clear = False
@@ -302,12 +303,22 @@ class EPLBController:
             or not self.parallel_config.enable_eplb
             or not self._has_registered_models
         ):
+            if is_dummy and self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
             return None
+        if is_profile:
+            if is_dummy and self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            return None
+        if (
+            self.expert_load_state is not None
+            and self.expert_load_state.trace_window_size
+            and (not is_dummy or stats_scheduler_step)
+        ):
+            self.expert_load_state.advance_step()
         if is_dummy:
             assert self.expert_load_state is not None
             self.expert_load_state.clear_current()
-            return None
-        if is_profile:
             return None
 
         policy_record = not skip_eplb and self.state._should_record_current_step(

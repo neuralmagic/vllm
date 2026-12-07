@@ -116,17 +116,21 @@ def _make_model_state(
 
 def test_shared_load_storage_preserves_active_width_allocation_size():
     num_layers, num_physical_experts, window_size = 3, 7, 11
-    owner = ExpertLoadState(torch.device("cpu"), window_size)
+    owner = ExpertLoadState(
+        torch.device("cpu"), window_size, trace_window_size=window_size
+    )
     model_state = owner.add_model(num_layers, num_physical_experts)
     storage = model_state.storage
+    history_storage = model_state.history_storage
     load_pass = model_state.current_buffer
     load_window = model_state.history_buffer
     assert load_window is not None
+    assert history_storage is not None
 
     assert storage is not None
-    expected_numel = num_layers * num_physical_experts * (window_size + 1)
     assert storage.dtype == torch.int32
-    assert storage.numel() == expected_numel
+    assert storage.numel() == (num_layers * num_physical_experts * (window_size + 1))
+    assert history_storage.numel() == window_size * num_layers * num_physical_experts
     assert load_pass.shape == (num_layers, num_physical_experts)
     assert load_window.shape == (window_size, num_layers, num_physical_experts)
     assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
@@ -157,21 +161,27 @@ def test_eplb_policy_window_excludes_stats_only_samples():
     )
 
 
-def test_elastic_eplb_history_shares_capacity_storage():
+def test_elastic_eplb_history_uses_active_width_storage():
     num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
-    owner = ExpertLoadState(torch.device("cpu"), window_size)
+    owner = ExpertLoadState(
+        torch.device("cpu"), window_size, trace_window_size=window_size
+    )
     model_state = owner.add_model(num_layers, num_physical_experts, capacity)
     storage = model_state.storage
+    history_storage = model_state.history_storage
     load_pass = model_state.current_buffer
     load_window = model_state.history_buffer
     assert load_window is not None
+    assert history_storage is not None
 
     assert storage is not None
     assert load_pass.shape == (num_layers, capacity)
-    assert load_window.shape == (window_size, num_layers, capacity)
-    assert storage.numel() == num_layers * capacity * (window_size + 1)
+    assert load_window.shape == (window_size, num_layers, num_physical_experts)
+    assert storage.numel() == num_layers * capacity
+    assert history_storage.numel() == window_size * num_layers * num_physical_experts
     assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
-    assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
+    assert load_window.untyped_storage().data_ptr() == history_storage.data_ptr()
+    assert history_storage.untyped_storage().data_ptr() != storage.data_ptr()
 
 
 def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
@@ -179,7 +189,10 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
     policy_window_size, trace_window_size = 3, 2
     history_size = policy_window_size + trace_window_size
     owner = ExpertLoadState(
-        torch.device("cpu"), history_size, policy_window_size=policy_window_size
+        torch.device("cpu"),
+        history_size,
+        policy_window_size=policy_window_size,
+        trace_window_size=trace_window_size,
     )
     load_state = owner.add_model(num_layers, old_size, capacity)
     storage = load_state.storage
@@ -253,7 +266,7 @@ def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
     )
     assert (
         model_state.expert_load_window.untyped_storage().data_ptr()
-        == storage.data_ptr()
+        == model_state.expert_load_window_buffer.data_ptr()
     )
     assert not load_pass_buffer.any()
     assert not load_window_buffer.any()

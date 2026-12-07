@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import deque
 from dataclasses import dataclass
 
 import torch
@@ -13,6 +14,7 @@ class ExpertLoadModelState:
     storage: torch.Tensor
     current_buffer: torch.Tensor
     current: torch.Tensor
+    history_storage: torch.Tensor | None
     history_buffer: torch.Tensor | None
     history: torch.Tensor | None
     active_width: int
@@ -27,10 +29,19 @@ class ExpertLoadState:
         history_size: int,
         *,
         policy_window_size: int = 0,
+        trace_window_size: int = 0,
     ):
         self.device = device
         self.history_size = history_size
         self.history_step = 0
+        self.policy_window_size = policy_window_size
+        self.trace_window_size = trace_window_size
+        assert history_size >= policy_window_size + trace_window_size
+        self.scheduler_step = 0
+        self._policy_rows: deque[int] = deque()
+        self._trace_rows: deque[tuple[int, int]] = deque()
+        self._policy_claims: set[int] = set()
+        self._trace_claims: set[int] = set()
         self.policy_eligibility = (
             torch.zeros(history_size, dtype=torch.bool)
             if policy_window_size and history_size > policy_window_size
@@ -47,26 +58,33 @@ class ExpertLoadState:
         capacity = capacity or active_width
         assert active_width <= capacity
         current_size = num_layers * capacity
-        history_size = current_size * self.history_size
+        history_size = self.history_size * num_layers * active_width
         storage = torch.zeros(
-            current_size + history_size, dtype=torch.int32, device=self.device
+            current_size + (history_size if capacity == active_width else 0),
+            dtype=torch.int32,
+            device=self.device,
         )
         current_buffer = storage[:current_size].view(num_layers, capacity)
+        if not self.history_size:
+            history_storage = None
+        elif capacity == active_width:
+            history_storage = storage[current_size:]
+        else:
+            history_storage = torch.zeros(
+                history_size, dtype=torch.int32, device=self.device
+            )
         history_buffer = (
-            storage[current_size:].view(self.history_size, num_layers, capacity)
-            if self.history_size
+            history_storage.view(self.history_size, num_layers, active_width)
+            if history_storage is not None
             else None
         )
         model_state = ExpertLoadModelState(
             storage=storage,
             current_buffer=current_buffer,
             current=current_buffer[:, :active_width],
+            history_storage=history_storage,
             history_buffer=history_buffer,
-            history=(
-                history_buffer[:, :, :active_width]
-                if history_buffer is not None
-                else None
-            ),
+            history=history_buffer,
             active_width=active_width,
         )
         self.models.append(model_state)
@@ -75,12 +93,30 @@ class ExpertLoadState:
     def set_active_width(self, model_state: ExpertLoadModelState, width: int) -> None:
         assert width <= model_state.current_buffer.shape[1]
         model_state.current = model_state.current_buffer[:, :width]
-        model_state.history = (
-            model_state.history_buffer[:, :, :width]
-            if model_state.history_buffer is not None
-            else None
-        )
+        if width != model_state.active_width and self.history_size:
+            history_storage = torch.zeros(
+                self.history_size * model_state.current_buffer.shape[0] * width,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            history_buffer = history_storage.view(
+                self.history_size, model_state.current_buffer.shape[0], width
+            )
+            if model_state.history_storage is not None:
+                model_state.history_storage.zero_()
+            model_state.history_storage = history_storage
+            model_state.history_buffer = history_buffer
+        model_state.history = model_state.history_buffer
         model_state.active_width = width
+
+    def advance_step(self) -> None:
+        self.scheduler_step += 1
+        if not self.trace_window_size:
+            return
+        first_retained_step = self.scheduler_step - self.trace_window_size + 1
+        while self._trace_rows and self._trace_rows[0][0] < first_retained_step:
+            _, row = self._trace_rows.popleft()
+            self._trace_claims.remove(row)
 
     def commit_step(
         self,
@@ -91,12 +127,38 @@ class ExpertLoadState:
     ) -> int | None:
         row = None
         if (policy_record or trace_record) and self.history_size:
-            row = self.history_step
+            if (
+                policy_record
+                and self.policy_window_size
+                and len(self._policy_rows) == self.policy_window_size
+            ):
+                expired_row = self._policy_rows.popleft()
+                self._policy_claims.remove(expired_row)
+                if self.policy_eligibility is not None:
+                    self.policy_eligibility[expired_row] = False
+            claimed_rows = self._policy_claims | self._trace_claims
+            row = next(
+                (
+                    (self.history_step + offset) % self.history_size
+                    for offset in range(self.history_size)
+                    if (self.history_step + offset) % self.history_size
+                    not in claimed_rows
+                ),
+                None,
+            )
+            if row is None:
+                raise RuntimeError("Expert-load history has no reclaimable slot")
             for model_state in self.models:
                 assert model_state.history is not None
                 model_state.history[row].copy_(model_state.current)
             if self.policy_eligibility is not None:
                 self.policy_eligibility[row] = policy_record
+            if policy_record and self.policy_window_size:
+                self._policy_rows.append(row)
+                self._policy_claims.add(row)
+            if trace_record and self.trace_window_size:
+                self._trace_rows.append((self.scheduler_step, row))
+                self._trace_claims.add(row)
             self.history_step = (row + 1) % self.history_size
         if clear_current:
             self.clear_current()
@@ -112,9 +174,20 @@ class ExpertLoadState:
     def reset(self) -> None:
         for model_state in self.models:
             model_state.storage.zero_()
+            if (
+                model_state.history_storage is not None
+                and model_state.history_storage.untyped_storage().data_ptr()
+                != model_state.storage.data_ptr()
+            ):
+                model_state.history_storage.zero_()
         if self.policy_eligibility is not None:
             self.policy_eligibility.zero_()
         self.history_step = 0
+        self.scheduler_step = 0
+        self._policy_rows.clear()
+        self._trace_rows.clear()
+        self._policy_claims.clear()
+        self._trace_claims.clear()
 
 
 def _is_capturing_or_compiling() -> bool:

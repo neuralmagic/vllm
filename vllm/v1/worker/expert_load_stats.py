@@ -621,7 +621,8 @@ class ExpertLoadStats:
         return ExpertLoadState(
             device,
             policy_window_size + trace_window_size,
-            policy_window_size=(policy_window_size if trace_window_size else 0),
+            policy_window_size=policy_window_size,
+            trace_window_size=trace_window_size,
         )
 
     @classmethod
@@ -914,7 +915,11 @@ class ExpertLoadStats:
         load_model_state = None
         if shared_load_buffer is None:
             load_state = ExpertLoadState(
-                device, config.window_size if config.trace_output_dir else 0
+                device,
+                config.window_size if config.trace_output_dir else 0,
+                trace_window_size=(
+                    config.window_size if config.trace_output_dir else 0
+                ),
             )
             load_model_state = load_state.add_model(len(modules), max(expert_counts))
             shared_load_buffer = load_model_state.current
@@ -1415,7 +1420,11 @@ class ExpertLoadStats:
                 for index, shared in enumerate(self.shared_counts):
                     if shared is not None:
                         self.counts[index, : shared.numel()].copy_(shared)
-            elif self.shared_load_buffer is not None and self.step_dummy:
+            elif (
+                self.shared_load_buffer is not None
+                and self.step_dummy
+                and not self.eplb_shared_load_buffer
+            ):
                 self.shared_load_buffer.zero_()
             if clear_shared and self.shared_load_buffer is None:
                 for shared in self.shared_counts:
@@ -1461,17 +1470,32 @@ class ExpertLoadStats:
             assert self.trace_history is not None
             if self.shared_trace_history is None:
                 self.trace_history.zero_()
-            destinations.append(self.slots[0].device[1])
-        for destination in destinations:
-            finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
-                self.counts,
-                self.summary,
-                destination,
-                self.counts.numel(),
-                destination is not None,
-                256,
-                LATEST=bool(self.config.trace_output_dir),
+            if self.load_state is None:
+                destinations.append(self.slots[0].device[1])
+        clear_counts_values = tuple(
+            sorted(
+                {
+                    self.shared_load_buffer is None
+                    or (clear_shared and self.load_state is None)
+                    for clear_shared in (False, True)
+                }
             )
+        )
+        for destination in destinations:
+            for latest in (False, True):
+                for clear_counts in clear_counts_values:
+                    finish_expert_load_iteration[
+                        (triton.cdiv(self.counts.numel(), 256),)
+                    ](
+                        self.counts,
+                        self.summary,
+                        destination,
+                        self.counts.numel(),
+                        destination is not None,
+                        256,
+                        LATEST=latest,
+                        CLEAR_COUNTS=clear_counts,
+                    )
         if self.trace_history is not None:
             copy_expert_load_trace_window[(triton.cdiv(self.counts.numel(), 256),)](
                 self.trace_history,
@@ -1496,6 +1520,12 @@ class ExpertLoadStats:
         if self.legacy_eplb:
             self.num_valid_tokens.zero_()
             return
+        if (
+            self.load_state is not None
+            and self.load_state.trace_window_size
+            and not self.eplb_shared_load_buffer
+        ):
+            self.load_state.advance_step()
         report = step % self.config.log_interval == 0
         trace = bool(self.config.trace_output_dir)
         trace_sample = trace and not (
@@ -1512,6 +1542,14 @@ class ExpertLoadStats:
                             shared.zero_()
             return
 
+        owner_history_row = None
+        if self.load_state is not None and not self.eplb_shared_load_buffer:
+            owner_history_row = self.load_state.commit_step(
+                policy_record=False,
+                trace_record=trace_sample,
+                clear_current=False,
+            )
+
         trace_destination = None
         history_size = 0
         trace_history = self.trace_history
@@ -1521,12 +1559,17 @@ class ExpertLoadStats:
         if trace_sample:
             if self.shared_trace_history is not None:
                 if history_step is None:
-                    if self.load_state is None:
+                    if self.eplb_shared_load_buffer:
                         raise RuntimeError(
                             "Missing EPLB history index for expert-load trace"
                         )
-                    history_step = self.load_state.history_step
-                history_row = history_step % history_size
+                    if owner_history_row is None:
+                        raise RuntimeError(
+                            "Missing owner history row for expert-load trace"
+                        )
+                    history_row = owner_history_row
+                else:
+                    history_row = history_step % history_size
             else:
                 history_row = (step - 1) % history_size
             if self.load_state is None:
@@ -1547,11 +1590,7 @@ class ExpertLoadStats:
             ),
         )
         if self.load_state is not None and not self.eplb_shared_load_buffer:
-            self.load_state.commit_step(
-                policy_record=False,
-                trace_record=trace_sample,
-                clear_current=True,
-            )
+            self.load_state.clear_current()
         self.num_valid_tokens.zero_()
         if trace:
             self.trace_step_generations[step] = self.step_map_generations

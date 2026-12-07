@@ -258,10 +258,10 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
     expert_load_storage: torch.Tensor | None = None
-    """Backing allocation for the pass counter and EPLB history views."""
+    """Storage backing the pass and, at active capacity, the history views."""
     expert_load_state: ExpertLoadModelState | None = None
     expert_load_window_buffer: torch.Tensor | None = None
-    """Capacity-sized backing view for the EPLB history."""
+    """Backing view for the active-width EPLB history."""
     map_snapshot_capacity: int = 3
 
     def _commit_eplb_maps_for_layer(
@@ -413,9 +413,8 @@ class EplbState:
         self.expert_load_state = expert_load_state or ExpertLoadState(
             device,
             expert_load_history_size,
-            policy_window_size=(
-                self.expert_load_window_size if trace_window_size else 0
-            ),
+            policy_window_size=self.expert_load_window_size,
+            trace_window_size=trace_window_size,
         )
         assert self.expert_load_state.history_size == expert_load_history_size
         if trace_window_size:
@@ -829,10 +828,6 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
-        if is_dummy:
-            # Do not record load metrics for dummy steps
-            self.expert_load_state.clear_current()
-
         if is_profile:
             self.rearrange(is_profile=True)
             return
@@ -1084,12 +1079,6 @@ class EplbState:
 
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
             global_expert_load_windows.append(global_expert_load_window)
-        if (
-            not is_profile
-            and not use_last_expert_load
-            and self.expert_load_policy_eligibility is not None
-        ):
-            self.expert_load_policy_eligibility.zero_()
         # Perform all-reduce to get the expert load across all ranks for each model
         global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
 
@@ -1436,6 +1425,9 @@ class EplbState:
         model_state.expert_load_pass = model_state.expert_load_state.current
         assert model_state.expert_load_state.history is not None
         model_state.expert_load_window = model_state.expert_load_state.history
+        model_state.expert_load_window_buffer = (
+            model_state.expert_load_state.history_buffer
+        )
         self.reset_load_history_for_topology(model_config)
 
     def reset_load_history_for_topology(self, model_config: ModelConfig) -> None:

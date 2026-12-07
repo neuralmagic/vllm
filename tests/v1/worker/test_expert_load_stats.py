@@ -122,6 +122,43 @@ def test_expert_load_state_owns_pass_and_history_lifecycle():
     assert not owner.policy_eligibility.any()
 
 
+def test_policy_history_survives_trace_only_steps_until_replaced():
+    owner = ExpertLoadState(
+        torch.device("cpu"),
+        history_size=4,
+        policy_window_size=2,
+        trace_window_size=2,
+    )
+    model_state = owner.add_model(num_layers=1, active_width=1)
+    assert owner.policy_eligibility is not None
+    assert model_state.history is not None
+
+    for _step, value, policy_record in (
+        (1, 1, True),
+        (2, 2, False),
+        (3, 3, False),
+        (4, 4, True),
+    ):
+        owner.advance_step()
+        model_state.current.fill_(value)
+        owner.commit_step(
+            policy_record=policy_record,
+            trace_record=True,
+            clear_current=True,
+        )
+
+    policy_rows = owner.policy_eligibility.nonzero().flatten().tolist()
+    assert len(policy_rows) == 2
+    assert sorted(model_state.history[policy_rows, 0, 0].tolist()) == [1, 4]
+
+    owner.advance_step()
+    model_state.current.fill_(5)
+    owner.commit_step(policy_record=True, trace_record=True, clear_current=True)
+    policy_rows = owner.policy_eligibility.nonzero().flatten().tolist()
+    assert len(policy_rows) == 2
+    assert sorted(model_state.history[policy_rows, 0, 0].tolist()) == [4, 5]
+
+
 def test_suppressed_controller_clears_pass_without_committing():
     owner = ExpertLoadState(torch.device("cpu"), history_size=2)
     model_state = owner.add_model(num_layers=1, active_width=2)
@@ -710,7 +747,7 @@ def test_owner_backed_trace_finishes_without_a_standalone_destination(
         window_size=2,
         trace_output_dir=str(tmp_path),
     )
-    owner = ExpertLoadState(torch.device("cuda"), history_size=2)
+    owner = ExpertLoadState(torch.device("cuda"), history_size=2, trace_window_size=2)
     model_state = owner.add_model(num_layers=1, active_width=2)
     stats = ExpertLoadStats(
         config,
