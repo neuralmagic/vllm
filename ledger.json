@@ -1,9 +1,13 @@
 {
- "head": "ea1e6f65f2fec8acafa150f4bea697fbee75bb61",
+ "head": "4fb7750de9ad1a8b355fa80b3350e562fdc40aea",
  "kernels": {
   "_C.silu_and_mul": [
    "5b0adb7920ce1833",
    "clean"
+  ],
+  "_moe_C.moe_align_block_size": [
+   "1da3dc336c8c1aa6",
+   "deferred"
   ]
  },
  "version": 1
