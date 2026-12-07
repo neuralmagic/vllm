@@ -409,15 +409,15 @@ class EplbState:
         """
         self.policy_process: EplbPolicyProcess | None = None
         self.expert_load_window_size = parallel_config.eplb_config.window_size
-        self.expert_load_history_size = self.expert_load_window_size + trace_window_size
+        expert_load_history_size = self.expert_load_window_size + trace_window_size
         self.expert_load_state = expert_load_state or ExpertLoadState(
             device,
-            self.expert_load_history_size,
+            expert_load_history_size,
             policy_window_size=(
                 self.expert_load_window_size if trace_window_size else 0
             ),
         )
-        assert self.expert_load_state.history_size == self.expert_load_history_size
+        assert self.expert_load_state.history_size == expert_load_history_size
         if trace_window_size:
             assert self.expert_load_state.policy_eligibility is not None
         """
@@ -488,6 +488,14 @@ class EplbState:
     @expert_load_window_step.setter
     def expert_load_window_step(self, value: int) -> None:
         self.expert_load_state.history_step = value
+
+    @property
+    def expert_load_history_size(self) -> int:
+        return self.expert_load_state.history_size
+
+    @expert_load_history_size.setter
+    def expert_load_history_size(self, value: int) -> None:
+        self.expert_load_state.history_size = value
 
     @property
     def expert_load_policy_eligibility(self) -> torch.Tensor | None:

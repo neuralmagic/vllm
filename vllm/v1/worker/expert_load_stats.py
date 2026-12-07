@@ -578,7 +578,7 @@ class ExpertLoadStats:
         mode = resolve_expert_load_stats_mode(
             stats_config, parallel.eplb_config.log_balancedness
         )
-        if parallel.enable_fault_tolerance and mode == "explicit":
+        if getattr(parallel, "enable_fault_tolerance", False) and mode == "explicit":
             raise ValueError(
                 "Expert-load reporting is not supported with fault tolerance"
             )
@@ -1121,7 +1121,7 @@ class ExpertLoadStats:
     @staticmethod
     def validate(vllm_config: VllmConfig) -> str | None:
         parallel = vllm_config.parallel_config
-        if parallel.enable_fault_tolerance:
+        if getattr(parallel, "enable_fault_tolerance", False):
             return "Expert-load reporting is not supported with fault tolerance"
         if not current_platform.is_cuda():
             return "Expert-load stats currently require CUDA"
