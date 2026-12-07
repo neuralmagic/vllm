@@ -1065,31 +1065,14 @@ class ExpertLoadStats:
             else:
                 slot_owners.append(np.asarray(owner_tensor[:expert_count]))
 
-        # Resolve static owners collectively before discarding TP replicas.
-        # Replicated routing belongs to TP rank zero; SP routing before dispatch
-        # owns a local shard.
-        keep = [
+        # Keep a tracker on every EP rank for report reduction, but record
+        # replicated routing on TP rank zero only. SP routing before dispatch
+        # owns a local shard on every TP rank.
+        record_load = [
             tp_rank == 0
             or (module.moe_config.sp_size > 1 and not module.do_naive_dispatch_combine)
             for module in modules
         ]
-        if not all(keep):
-            modules = [module for module, include in zip(modules, keep) if include]
-            layers = [module.layer_id for module in modules]
-            shared_counts = [
-                shared for shared, include in zip(shared_counts, keep) if include
-            ]
-            expert_counts = [
-                count for count, include in zip(expert_counts, keep) if include
-            ]
-            physical_maps = [
-                mapping for mapping, include in zip(physical_maps, keep) if include
-            ]
-            slot_owners = [
-                owners for owners, include in zip(slot_owners, keep) if include
-            ]
-        if not modules:
-            return None
 
         if shared_load_buffer is None:
             load_state = ExpertLoadState(
@@ -1184,7 +1167,7 @@ class ExpertLoadStats:
         stats.model = model
         stats.vllm_config = vllm_config
         for index, module in enumerate(modules):
-            if shared_counts[index] is not None:
+            if not record_load[index] or shared_counts[index] is not None:
                 continue
             if isinstance(module, DeepGemmMegaMoEExperts):
                 expert_load_stats = ExpertLoadLayer(
