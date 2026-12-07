@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -24,7 +24,6 @@ from vllm.config.expert_load import (
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
-    ExpertLoadModelState,
     ExpertLoadState,
     copy_expert_load_trace_window,
     finish_expert_load_iteration,
@@ -37,6 +36,9 @@ from vllm.triton_utils import triton
 logger = init_logger(__name__)
 
 _MAX_PENDING_DROP_GENERATIONS_PER_LAYER = 2
+_MapSnapshot = dict[int, tuple[int, ...]]
+_MapSnapshots = _MapSnapshot | list[_MapSnapshot]
+_MapState = tuple[list[int] | None, int, _MapSnapshots]
 
 
 def _trace_window_steps(step: int, window_size: int) -> list[int]:
@@ -978,7 +980,6 @@ class ExpertLoadStats:
                 shared_load_buffer, max(expert_counts), shared_trace_history
             )
         load_state = load_state_owner if eplb_shared_load_buffer else None
-        load_model_state = None
         if shared_load_buffer is None:
             load_state = ExpertLoadState(
                 device,
@@ -987,9 +988,9 @@ class ExpertLoadStats:
                     config.window_size if config.trace_output_dir else 0
                 ),
             )
-            load_model_state = load_state.add_model(len(modules), max(expert_counts))
-            shared_load_buffer = load_model_state.current
-            shared_trace_history = load_model_state.history
+            model_state = load_state.add_model(len(modules), max(expert_counts))
+            shared_load_buffer = model_state.current
+            shared_trace_history = model_state.history
         ep_group = get_ep_group()
         slot_owners = []
         for module, expert_count, shared in zip(modules, expert_counts, shared_counts):
@@ -1085,7 +1086,7 @@ class ExpertLoadStats:
                 slot_owners.append(owner_tensor[:expert_count].cpu().numpy())
             else:
                 slot_owners.append(np.asarray(owner_tensor[:expert_count]))
-        map_states: list[tuple[list[int] | None, int, Any]] = []
+        map_states: list[_MapState] = []
         for module, global_to_physical, shared in zip(
             modules, physical_maps, shared_counts
         ):
@@ -1160,7 +1161,6 @@ class ExpertLoadStats:
             backend=vllm_config.parallel_config.all2all_backend,
             ep_group_size=ep_group.world_size,
             load_state=load_state,
-            load_model_state=load_model_state,
             eplb_shared_load_buffer=eplb_shared_load_buffer,
         )
         stats.ep_group = ep_group
@@ -1267,12 +1267,11 @@ class ExpertLoadStats:
         slot_owners: list[np.ndarray] | None = None,
         mode: str = "explicit",
         legacy_eplb: bool = False,
-        map_states: list[tuple[list[int] | None, int, Any]] | None = None,
+        map_states: list[_MapState] | None = None,
         model_role: str = "target",
         backend: str | None = None,
         ep_group_size: int | None = None,
         load_state: ExpertLoadState | None = None,
-        load_model_state: ExpertLoadModelState | None = None,
         eplb_shared_load_buffer: bool = False,
     ):
         self.config = config
@@ -1294,7 +1293,6 @@ class ExpertLoadStats:
         self.shared_load_buffer = shared_load_buffer
         self.shared_trace_history = shared_trace_history
         self.load_state = load_state
-        self.load_model_state = load_model_state
         self.eplb_shared_load_buffer = eplb_shared_load_buffer
         self.slot_owners = slot_owners or []
         self.map_states = map_states or [
@@ -1461,7 +1459,12 @@ class ExpertLoadStats:
                 generations_for_step[layer_index]
                 for generations_for_step in trace_generations
             )
-            layer_snapshots = snapshots if generations is None else snapshots[map_layer]
+            if generations is None:
+                assert isinstance(snapshots, dict)
+                layer_snapshots = snapshots
+            else:
+                assert isinstance(snapshots, list)
+                layer_snapshots = snapshots[map_layer]
             for generation in requested:
                 mapping = layer_snapshots.get(generation)
                 if mapping is not None:
@@ -1973,7 +1976,7 @@ class ExpertLoadStats:
     @contextmanager
     def record(
         self, num_tokens: int, *, history_step: int | None = None
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """Bound collection to a real model forward, outside graph capture."""
         if not self.active or num_tokens == 0:
             yield

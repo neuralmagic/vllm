@@ -79,7 +79,6 @@ def _make_shared_trace_stats(
         shared_load_buffer=model_state.current,
         shared_trace_history=model_state.history,
         load_state=owner,
-        load_model_state=model_state,
         model_role=model_role,
     )
 
@@ -958,7 +957,6 @@ def test_owner_backed_trace_finishes_without_a_standalone_destination(
         shared_load_buffer=model_state.current,
         shared_trace_history=model_state.history,
         load_state=owner,
-        load_model_state=model_state,
         eplb_shared_load_buffer=eplb_shares_owner,
     )
     stats.warmup()
