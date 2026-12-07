@@ -202,6 +202,7 @@ class EPLBController:
         self.stats_recording = False
         self._load_step_prepared = False
         self._load_step_clear = False
+        self._suppressed_clear_pending = False
 
     @contextmanager
     def suppress(self, *, stats_active: bool = False) -> Generator[None]:
@@ -285,6 +286,12 @@ class EPLBController:
         )
 
     def set_suppressed(self, suppressed: bool) -> None:
+        if suppressed and not self.suppressed:
+            self._suppressed_clear_pending = True
+        elif not suppressed and self._suppressed_clear_pending:
+            if self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            self._suppressed_clear_pending = False
         self.suppressed = suppressed
         self.refresh_recording_gate()
 
@@ -313,8 +320,13 @@ class EPLBController:
         self._load_step_prepared = False
         self._load_step_clear = False
         if self.suppressed:
-            if self.expert_load_state is not None:
+            if (
+                self._suppressed_clear_pending
+                and not skip_counter_clear
+                and self.expert_load_state is not None
+            ):
                 self.expert_load_state.clear_current()
+                self._suppressed_clear_pending = False
             return None
         if (
             self.state is None

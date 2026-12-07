@@ -45,6 +45,7 @@ from vllm.v1.worker.expert_load_stats import (
     _resolved_static_physical_to_global,
     _static_slot_ownership,
     _trace_drop_details,
+    _trace_flush_steps,
     _trace_history_row,
     _trace_history_rows,
     _trace_rows_for_steps,
@@ -206,8 +207,17 @@ def test_zero_token_step_keeps_zero_trace_out_of_policy_window():
     assert not model_state.history[row].any()
 
 
-def test_suppressed_controller_clears_pass_without_committing():
-    owner = ExpertLoadState(torch.device("cpu"), history_size=2)
+def test_suppressed_controller_clears_pass_once_and_honors_skip():
+    class ClearTrackingExpertLoadState(ExpertLoadState):
+        def __init__(self):
+            self.clear_count = 0
+            super().__init__(torch.device("cpu"), history_size=2)
+
+        def clear_current(self) -> None:
+            self.clear_count += 1
+            super().clear_current()
+
+    owner = ClearTrackingExpertLoadState()
     model_state = owner.add_model(num_layers=1, active_width=2)
     controller = EPLBController(ParallelConfig(), torch.device("cpu"))
     controller.prepare_load(owner)
@@ -215,11 +225,20 @@ def test_suppressed_controller_clears_pass_without_committing():
     model_state.current.fill_(3)
 
     history_step = controller.prepare_load_step(
-        is_dummy=False, is_profile=False, skip_eplb=False
+        is_dummy=False,
+        is_profile=False,
+        skip_eplb=False,
+        skip_counter_clear=True,
     )
 
     assert history_step is None
     assert owner.history_step == 0
+    assert model_state.current.tolist() == [[3, 3]]
+
+    controller.prepare_load_step(is_dummy=False, is_profile=False, skip_eplb=False)
+    controller.prepare_load_step(is_dummy=False, is_profile=False, skip_eplb=False)
+
+    assert owner.clear_count == 1
     assert not model_state.current.any()
 
 
@@ -816,6 +835,28 @@ def test_trace_report_windows_overlap_and_clip_to_first_step():
     assert _trace_window_steps(6, 4) == [3, 4, 5, 6]
 
 
+def test_partial_trace_flush_uses_the_next_report_sampling_schedule():
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=1000,
+        window_size=100,
+        trace_output_dir="unused",
+    )
+
+    assert _trace_flush_steps(100, config) == ()
+    assert _trace_flush_steps(950, config) == tuple(range(901, 951))
+    assert _trace_flush_steps(1000, config) == ()
+    assert _trace_flush_steps(1050, config) == ()
+    assert _trace_flush_steps(1950, config) == tuple(range(1901, 1951))
+
+    overlapping = ExpertLoadStatsConfig(
+        enabled=True, log_interval=4, window_size=6, trace_output_dir="unused"
+    )
+    assert _trace_flush_steps(4, overlapping) == ()
+    assert _trace_flush_steps(5, overlapping) == (5,)
+    assert _trace_flush_steps(7, overlapping) == (5, 6, 7)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 def test_eplb_counters_and_trace_history_are_reused():
     config = ExpertLoadStatsConfig(
@@ -835,6 +876,34 @@ def test_eplb_counters_and_trace_history_are_reused():
 
     assert stats.counts.data_ptr() == counts.data_ptr()
     assert stats.trace_history is history
+    stats.close()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_warmup_copies_active_width_trace_history_into_capacity_buffer(tmp_path):
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=4,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    history = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.int32, device="cuda")
+    stats = ExpertLoadStats(
+        config,
+        [0],
+        4,
+        {"ep_rank": 0},
+        torch.device("cuda"),
+        shared_trace_history=history,
+    )
+
+    stats.warmup()
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(
+        stats.slots[0].device[1],
+        torch.tensor([[1, 2, 0, 0]], dtype=torch.int64, device="cuda"),
+    )
     stats.close()
 
 
@@ -1034,7 +1103,9 @@ def test_reports_reduce_once_per_distinct_ep_group(monkeypatch, defer_report):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
-def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
+def test_topology_flush_exports_trace_without_latest_summary(tmp_path, monkeypatch):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
     config = ExpertLoadStatsConfig(
         enabled=True,
         log_interval=4,
@@ -1055,14 +1126,42 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
         expert_counts=[4],
         shared_trace_history=history,
     )
-    stats.iteration = 8
-    stats.trace_step_to_row = {7: 1, 8: 2}
-    stats.trace_step_generations = {7: [0], 8: [0]}
-    stats.trace_generations[1] = [0]
-    stats.trace_generations[2] = [0]
-    group = ExpertLoadStatsGroup([stats])
+    dummy_history = torch.zeros_like(history)
+    dummy_stats = ExpertLoadStats(
+        config,
+        [13],
+        4,
+        {"dp_rank": 0, "tp_rank": 0},
+        torch.device("cuda"),
+        expert_counts=[4],
+        shared_trace_history=dummy_history,
+        model_role="draft",
+    )
+    stats.active = True
+    dummy_stats.active = True
+    group = ExpertLoadStatsGroup([stats, dummy_stats])
+    reduce = Mock(return_value=True)
+    monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
+    for step in range(1, 4):
+        stats.begin_step(1)
+        dummy_stats.begin_step(0, is_dummy=True)
+        if stats.recording_enabled:
+            stats.counts.copy_(
+                torch.tensor([[0, 3, 0, 0]], dtype=torch.int64, device="cuda")
+            )
+        stats.finish_step()
+        dummy_stats.finish_step()
+        if step == 1:
+            group.flush_trace_window()
+            assert reduce.call_count == 0
+    assert (
+        stats.trace_step_generations == dummy_stats.trace_step_generations == {3: [0]}
+    )
+    assert stats.trace_step_to_row == {3: 2}
+    assert dummy_stats.trace_step_to_row == {}
 
     group.flush_trace_window()
+    assert reduce.call_count == 1
     group.close()
 
     assert stats.reporter.path is not None
@@ -1079,16 +1178,79 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
         )
         for record in trace_rows
     ] == [
-        (7, 0, 1, {"step_begin": 7, "step_end": 8}),
-        (7, 1, 2, {"step_begin": 7, "step_end": 8}),
-        (7, 2, 0, {"step_begin": 7, "step_end": 8}),
-        (7, 3, 0, {"step_begin": 7, "step_end": 8}),
-        (8, 0, 0, {"step_begin": 7, "step_end": 8}),
-        (8, 1, 3, {"step_begin": 7, "step_end": 8}),
-        (8, 2, 0, {"step_begin": 7, "step_end": 8}),
-        (8, 3, 0, {"step_begin": 7, "step_end": 8}),
+        (3, 0, 0, {"step_begin": 3, "step_end": 3}),
+        (3, 1, 3, {"step_begin": 3, "step_end": 3}),
+        (3, 2, 0, {"step_begin": 3, "step_end": 3}),
+        (3, 3, 0, {"step_begin": 3, "step_end": 3}),
     ]
     assert not any(record["event"] == "vllm.expert_load" for record in records)
+    assert dummy_stats.reporter.path is not None
+    dummy_records = [
+        json.loads(line) for line in dummy_stats.reporter.path.read_text().splitlines()
+    ]
+    dummy_trace_rows = [record for record in dummy_records if "iteration" in record]
+    assert [
+        (record["iteration"], record["count"], record["sample_window"])
+        for record in dummy_trace_rows
+    ] == [
+        (3, 0, {"step_begin": 3, "step_end": 3}),
+        (3, 0, {"step_begin": 3, "step_end": 3}),
+        (3, 0, {"step_begin": 3, "step_end": 3}),
+        (3, 0, {"step_begin": 3, "step_end": 3}),
+    ]
+    assert not any(record["event"] == "vllm.expert_load" for record in dummy_records)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_flush_after_report_skips_collective_until_next_trace_lookback(
+    tmp_path, monkeypatch
+):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=4,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    history = torch.zeros((3, 1, 4), dtype=torch.int32, device="cuda")
+    stats = ExpertLoadStats(
+        config,
+        [12],
+        4,
+        {"dp_rank": 0, "tp_rank": 0},
+        torch.device("cuda"),
+        expert_counts=[4],
+        shared_trace_history=history,
+    )
+    stats.active = True
+    group = ExpertLoadStatsGroup([stats])
+    reduce = Mock(return_value=True)
+    monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
+
+    for _step in range(1, 6):
+        stats.begin_step(1)
+        if stats.recording_enabled:
+            stats.counts.copy_(
+                torch.tensor([[1, 2, 0, 0]], dtype=torch.int64, device="cuda")
+            )
+        stats.finish_step()
+
+    assert reduce.call_count == 1
+    group.flush_trace_window()
+    assert reduce.call_count == 1
+    group.close()
+
+    assert stats.reporter.path is not None
+    records = [
+        json.loads(line) for line in stats.reporter.path.read_text().splitlines()
+    ]
+    assert [record["iteration"] for record in records if "iteration" in record] == [
+        3,
+        3,
+        4,
+        4,
+    ]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
@@ -1112,16 +1274,30 @@ def test_shutdown_flush_skips_cross_dp_trace_group(tmp_path):
     stats.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=2)
     )
-    stats.trace_step_to_row = {3: 0}
-    stats.trace_generations[0] = [0]
+    stats.active = True
+    for _step in range(1, 5):
+        stats.begin_step(1)
+        if stats.recording_enabled:
+            stats.counts.copy_(
+                torch.tensor([[1, 2, 0, 0]], dtype=torch.int64, device="cuda")
+            )
+        stats.finish_step()
     group = ExpertLoadStatsGroup([stats])
 
     group.flush_trace_window(local_only=True)
     group.close()
 
-    assert stats.trace_step_to_row == {3: 0}
+    assert stats.trace_step_to_row == {4: 0}
     assert stats.reporter.path is not None
-    assert not stats.reporter.path.exists()
+    records = [
+        json.loads(line) for line in stats.reporter.path.read_text().splitlines()
+    ]
+    assert [record["iteration"] for record in records if "iteration" in record] == [
+        4,
+        4,
+        4,
+        4,
+    ]
 
 
 def test_writer_backpressure_drops_trace_detail_but_keeps_summary_plan():

@@ -43,6 +43,17 @@ def _trace_window_steps(step: int, window_size: int) -> list[int]:
     return list(range(max(1, step - window_size + 1), step + 1))
 
 
+def _trace_flush_steps(step_end: int, config: ExpertLoadStatsConfig) -> tuple[int, ...]:
+    completed_report = step_end - step_end % config.log_interval
+    next_report = completed_report + config.log_interval
+    first_sample = max(
+        1,
+        completed_report + 1,
+        next_report - config.window_size + 1,
+    )
+    return tuple(range(first_sample, step_end + 1))
+
+
 def _trace_history_rows(
     history_step: int, step_end: int, trace_steps: Sequence[int], history_size: int
 ) -> list[int]:
@@ -1552,15 +1563,7 @@ class ExpertLoadStats:
                         CLEAR_COUNTS=clear_counts,
                     )
         if self.trace_history is not None:
-            copy_expert_load_trace_window[(triton.cdiv(self.counts.numel(), 256),)](
-                self.trace_history,
-                self.slots[0].device[1],
-                1,
-                0,
-                self.counts.numel(),
-                self.trace_history.shape[0],
-                256,
-            )
+            _copy_trace_rows(self.slots[0].device, self.trace_history, [0])
 
     def end(
         self,
@@ -2193,14 +2196,15 @@ class ExpertLoadStatsGroup:
 
             step_ends = {tracker.iteration for tracker in trace_trackers}
             window_sizes = {tracker.config.window_size for tracker in trace_trackers}
-            if len(step_ends) != 1 or len(window_sizes) != 1:
+            log_intervals = {tracker.config.log_interval for tracker in trace_trackers}
+            if len(step_ends) != 1 or len(window_sizes) != 1 or len(log_intervals) != 1:
                 logger.warning(
                     "Dropping expert-load trace window before Elastic EP resize "
                     "because model roles have diverged report clocks."
                 )
                 continue
             step_end = next(iter(step_ends))
-            steps = tuple(_trace_window_steps(step_end, next(iter(window_sizes))))
+            steps = _trace_flush_steps(step_end, trace_trackers[0].config)
             if not steps:
                 continue
 
