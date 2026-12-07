@@ -17,6 +17,7 @@ from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
     resolve_expert_load_stats_mode,
 )
+from vllm.distributed import expert_load as expert_load_module
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
     _record_expert_load,
@@ -550,6 +551,7 @@ def test_record_context_excludes_inactive_and_zero_token_calls(
     stats.active = active
     stats.recording_enabled = False
     stats.record_enabled = torch.tensor(False)
+    stats.record_layers = []
     stats.shared_load_buffer = None
     stats.begin, stats.end = Mock(), Mock()
     execute = Mock(return_value="output")
@@ -563,6 +565,7 @@ def test_failed_forward_disarms_recording():
     stats.active = True
     stats.recording_enabled = False
     stats.record_enabled = torch.tensor(False)
+    stats.record_layers = []
     stats.begin, stats.end = Mock(), Mock()
     stats.num_valid_tokens = torch.tensor(3)
     stats.counts = torch.ones((2, 3))
@@ -949,6 +952,32 @@ def test_gpu_histogram_maps_logical_ids_to_physical_slots():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_eager_expert_load_record_skips_ineligible_kernel_launch(monkeypatch):
+    class RecordingKernel:
+        def __getitem__(self, _grid):
+            def launch(_ids, counts, *_args, **_kwargs):
+                counts.add_(1)
+
+            return launch
+
+    counts = torch.zeros(4, dtype=torch.int32, device="cuda")
+    valid = torch.ones((), dtype=torch.int32, device="cuda")
+    layer = ExpertLoadLayer(counts, valid, 0, 0, 1, False)
+    layer.recording_enabled = False
+    monkeypatch.setattr(expert_load_module, "_record_expert_load", RecordingKernel())
+    ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+
+    layer.record(ids)
+    torch.testing.assert_close(counts, torch.zeros_like(counts))
+
+    layer.recording_enabled = True
+    layer.record(ids)
+    torch.testing.assert_close(
+        counts, torch.tensor([1, 1, 1, 1], dtype=torch.int32, device="cuda")
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
     config = ExpertLoadStatsConfig(
         enabled=True,
@@ -962,6 +991,7 @@ def test_gpu_graph_replay_reads_live_valid_count_and_exports(tmp_path):
     ids = torch.tensor([[0, 1], [1, 2], [2, 2], [0, 0]], device="cuda")
 
     layer = ExpertLoadLayer(stats.counts[0], stats.num_valid_tokens, 0, 0, 1, False)
+    layer.recording_enabled = False
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):

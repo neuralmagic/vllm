@@ -1037,7 +1037,9 @@ class ExpertLoadStats:
                     False,
                     physical_maps[index],
                     stats.record_enabled,
+                    recording_enabled=stats.recording_enabled,
                 )
+                stats.record_layers.append(expert_load_stats)
                 previous_capture = module.capture_fn
 
                 def capture_routed_experts(
@@ -1056,7 +1058,7 @@ class ExpertLoadStats:
                 )
                 continue
             assert isinstance(module.router, BaseRouter)
-            module.router.expert_load_stats = ExpertLoadLayer(
+            expert_load_stats = ExpertLoadLayer(
                 stats.counts[index, : expert_counts[index]],
                 stats.num_valid_tokens,
                 ranks["dp_rank"],
@@ -1065,7 +1067,10 @@ class ExpertLoadStats:
                 module.do_naive_dispatch_combine,
                 physical_maps[index],
                 stats.record_enabled,
+                recording_enabled=stats.recording_enabled,
             )
+            stats.record_layers.append(expert_load_stats)
+            module.router.expert_load_stats = expert_load_stats
         return stats
 
     @staticmethod
@@ -1168,6 +1173,7 @@ class ExpertLoadStats:
         self.shared_counts = shared_counts or [None] * len(layers)
         self.num_valid_tokens = torch.zeros((), dtype=torch.int32, device=device)
         self.record_enabled = torch.zeros((), dtype=torch.bool, device=device)
+        self.record_layers: list[ExpertLoadLayer] = []
         self.trace_history = shared_trace_history
         if self.trace_history is None and config.trace_output_dir:
             self.trace_history = torch.zeros(
@@ -1267,6 +1273,8 @@ class ExpertLoadStats:
         if enabled != self.recording_enabled:
             self.record_enabled.fill_(enabled)
             self.recording_enabled = enabled
+            for layer in self.record_layers:
+                layer.recording_enabled = enabled
 
     def begin_step(self, num_tokens: int, *, is_dummy: bool = False) -> None:
         if not self.active or self.step_pending:
@@ -1346,8 +1354,7 @@ class ExpertLoadStats:
             return
         self.step_pending = False
         self.num_valid_tokens.zero_()
-        self.record_enabled.zero_()
-        self.recording_enabled = False
+        self._set_recording(False)
         self.counts.zero_()
         for shared in self.shared_counts:
             if shared is not None:
@@ -1779,6 +1786,7 @@ class ExpertLoadStats:
         if self.closed:
             return
         self.active = False
+        self._set_recording(False)
         try:
             # Shutdown is allowed to wait; serving never waits on the writer.
             self._log_pending_legacy(wait=True)
@@ -1857,6 +1865,8 @@ class ExpertLoadStatsGroup:
     @active.setter
     def active(self, enabled: bool) -> None:
         for tracker in self.trackers:
+            if not enabled:
+                tracker._set_recording(False)
             tracker.active = enabled
 
     @property

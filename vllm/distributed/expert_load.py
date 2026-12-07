@@ -8,6 +8,13 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+def _is_capturing_or_compiling() -> bool:
+    return (
+        torch.compiler.is_compiling()
+        or torch.accelerator.current_stream().is_capturing()
+    )
+
+
 @triton.jit
 def record_physical_expert_load(
     expert_ids,
@@ -190,6 +197,7 @@ class ExpertLoadLayer:
     naive_dispatch: bool
     global_to_physical: torch.Tensor | None = None
     record_enabled: torch.Tensor | None = None
+    recording_enabled: bool = True
 
     def token_span(self, topk_ids: torch.Tensor) -> tuple[int, int, int]:
         from vllm.forward_context import get_forward_context
@@ -207,6 +215,8 @@ class ExpertLoadLayer:
 
     def record(self, topk_ids: torch.Tensor) -> None:
         if topk_ids.numel() == 0:
+            return
+        if not self.recording_enabled and not _is_capturing_or_compiling():
             return
         start, end, offset = self.token_span(topk_ids)
         _record_expert_load[(triton.cdiv(topk_ids.numel(), 256),)](
