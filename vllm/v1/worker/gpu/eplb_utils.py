@@ -56,6 +56,7 @@ def finish_eplb_step(
     is_profile: bool = False,
     skip_eplb: bool = False,
     skip_policy_recording: bool = False,
+    skip_counter_clear: bool = False,
     stats_scheduler_step: bool = False,
     advance_eplb: bool = True,
     defer_stats_report: bool = False,
@@ -67,6 +68,7 @@ def finish_eplb_step(
         is_profile=is_profile,
         skip_eplb=skip_eplb,
         skip_policy_recording=skip_policy_recording,
+        skip_counter_clear=skip_counter_clear,
         stats_scheduler_step=stats_scheduler_step,
     )
     if stats is not None and (not is_dummy or stats_scheduler_step):
@@ -305,6 +307,7 @@ class EPLBController:
         is_profile: bool,
         skip_eplb: bool,
         skip_policy_recording: bool = False,
+        skip_counter_clear: bool = False,
         stats_scheduler_step: bool = False,
     ) -> int | None:
         self._load_step_prepared = False
@@ -336,10 +339,10 @@ class EPLBController:
             self.expert_load_state.clear_current()
             return None
 
-        policy_record = self._should_record_policy_sample(
-            skip_eplb=skip_eplb,
-            skip_policy_recording=skip_policy_recording,
+        policy_recording = self._should_record_policy_sample(
+            skip_eplb=skip_eplb, skip_policy_recording=False
         )
+        policy_record = policy_recording and not skip_policy_recording
         stats_trace = (
             self.stats_recording
             and self.stats_config is not None
@@ -350,12 +353,8 @@ class EPLBController:
             policy_record=policy_record, stats_trace=stats_trace
         )
         self._load_step_prepared = True
-        self._load_step_clear = (
-            skip_eplb
-            or skip_policy_recording
-            or policy_record
-            or stats_trace
-            or self.stats_recording
+        self._load_step_clear = not skip_counter_clear and (
+            skip_eplb or policy_recording or stats_trace or self.stats_recording
         )
         return history_step
 

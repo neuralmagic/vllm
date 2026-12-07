@@ -258,7 +258,7 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
     expert_load_storage: torch.Tensor | None = None
-    """Storage backing the pass and, at active capacity, the history views."""
+    """Storage backing the pass counter."""
     expert_load_state: ExpertLoadModelState | None = None
     expert_load_window_buffer: torch.Tensor | None = None
     """Backing view for the active-width EPLB history."""
@@ -655,6 +655,7 @@ class EplbState:
             model.num_moe_layers,
             model.num_physical_experts,
             physical_expert_capacity,
+            separate_history=self.parallel_config.enable_elastic_ep,
         )
         expert_load_storage = load_state.storage
         expert_load_pass_buffer = load_state.current_buffer

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +18,7 @@ import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
@@ -34,7 +37,7 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.expert_load_stats import _compute_legacy_eplb_load_stats
-from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
+from vllm.v1.worker.gpu.eplb_utils import EPLBController, draft_model_supports_eplb
 
 
 @pytest.mark.parametrize(
@@ -182,6 +185,114 @@ def test_elastic_eplb_history_uses_active_width_storage():
     assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
     assert load_window.untyped_storage().data_ptr() == history_storage.data_ptr()
     assert history_storage.untyped_storage().data_ptr() != storage.data_ptr()
+
+
+def test_elastic_eplb_releases_full_capacity_history_after_shrink(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        elastic_ep_max_dp_size=1,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, window_size=2, trace_output_dir="unused"
+    )
+    owner = ExpertLoadState(
+        torch.device("cpu"), 4, policy_window_size=2, trace_window_size=2
+    )
+    controller, model_config = _make_registered_test_controller(
+        monkeypatch, parallel_config, stats_config, owner
+    )
+    assert controller.state is not None
+    model_state = controller.state.model_states[hash_config_cached(model_config)]
+    load_state = model_state.expert_load_state
+    assert load_state is not None
+    assert load_state.history_storage is not None
+    history_storage_ref = weakref.ref(load_state.history_storage)
+    pass_storage = load_state.storage
+    assert pass_storage.numel() == 4
+    assert load_state.history_storage.data_ptr() != pass_storage.data_ptr()
+
+    controller.state.reconfigure_physical_expert_slots(model_config, 2)
+    gc.collect()
+
+    assert history_storage_ref() is None
+    assert model_state.expert_load_storage is pass_storage
+    assert model_state.expert_load_pass_buffer.data_ptr() == pass_storage.data_ptr()
+    assert model_state.expert_load_window_buffer is not None
+    assert model_state.expert_load_window_buffer.shape == (4, 1, 2)
+    assert model_state.expert_load_window_buffer.data_ptr() != pass_storage.data_ptr()
+
+
+def test_no_forward_trace_step_skips_counter_clear(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, log_interval=10, window_size=2, trace_output_dir="unused"
+    )
+
+    class ClearTrackingExpertLoadState(ExpertLoadState):
+        def __init__(self):
+            self.clear_count = 0
+            super().__init__(
+                torch.device("cpu"),
+                4,
+                policy_window_size=2,
+                trace_window_size=2,
+            )
+
+        def clear_current(self) -> None:
+            self.clear_count += 1
+            super().clear_current()
+
+    owner = ClearTrackingExpertLoadState()
+    controller, model_config = _make_registered_test_controller(
+        monkeypatch, parallel_config, stats_config, owner
+    )
+    assert controller.state is not None
+    model_state = controller.state.model_states[hash_config_cached(model_config)]
+    load_state = model_state.expert_load_state
+    assert load_state is not None
+    controller.set_stats_owner(True)
+    controller.set_stats_recording(True)
+
+    controller.prepare_load_step(
+        is_dummy=False,
+        is_profile=False,
+        skip_eplb=False,
+        skip_policy_recording=True,
+        skip_counter_clear=True,
+    )
+    controller.finish_load_step()
+
+    assert owner.clear_count == 0
+    assert owner.history_step == 1
+    assert load_state.history is not None
+    assert not load_state.history[0].any()
+    assert owner.policy_eligibility is not None
+    assert not owner.policy_eligibility[0]
 
 
 def test_elastic_eplb_reconfigure_resets_shared_load_history(monkeypatch):
@@ -481,6 +592,11 @@ class _EplbTestModel:
     ) -> None:
         pass
 
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        pass
+
 
 class _EplbTestModelConfig:
     def __init__(self, name: str):
@@ -524,6 +640,27 @@ class _EplbTestGroup:
 class _EplbTestEvent:
     def record(self, stream: torch.Stream | None = None) -> None:
         pass
+
+
+def _make_registered_test_controller(
+    monkeypatch,
+    parallel_config: ParallelConfig,
+    stats_config: ExpertLoadStatsConfig,
+    owner: ExpertLoadState,
+) -> tuple[EPLBController, _EplbTestModelConfig]:
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    controller = EPLBController(parallel_config, torch.device("cpu"), stats_config)
+    controller.prepare_load(owner)
+    model_config = _EplbTestModelConfig("test")
+    assert controller.maybe_register_model(_EplbTestModel(4, 0), model_config)
+    return controller, model_config
 
 
 @pytest.mark.parametrize("use_async", [False, True])

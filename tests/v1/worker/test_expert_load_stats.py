@@ -795,6 +795,22 @@ def test_summary_only_skips_steps_without_a_report():
     assert _requires_sample(100, config, recording_enabled=False)
 
 
+def test_trace_sampling_stays_within_each_report_lookback():
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=1000,
+        window_size=100,
+        trace_output_dir="unused",
+    )
+
+    assert not _requires_sample(1, config, recording_enabled=False)
+    assert not _requires_sample(900, config, recording_enabled=False)
+    assert _requires_sample(901, config, recording_enabled=False)
+    assert _requires_sample(1000, config, recording_enabled=False)
+    assert not _requires_sample(1001, config, recording_enabled=False)
+    assert _requires_sample(1901, config, recording_enabled=False)
+
+
 def test_trace_report_windows_overlap_and_clip_to_first_step():
     assert _trace_window_steps(3, 4) == [1, 2, 3]
     assert _trace_window_steps(6, 4) == [3, 4, 5, 6]

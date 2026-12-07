@@ -237,7 +237,12 @@ def _advance_trace_window(pending_steps: set[int], plan: _ExpertLoadReportPlan) 
 
 
 def _step_is_eligible(step: int, config: ExpertLoadStatsConfig) -> bool:
-    return bool(config.trace_output_dir) or step % config.log_interval == 0
+    if config.trace_output_dir:
+        next_report = (step + config.log_interval - 1) // config.log_interval
+        next_report *= config.log_interval
+        if step >= next_report - config.window_size + 1:
+            return True
+    return step % config.log_interval == 0
 
 
 def _requires_sample(

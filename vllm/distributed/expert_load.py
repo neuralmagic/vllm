@@ -54,20 +54,23 @@ class ExpertLoadState:
         num_layers: int,
         active_width: int,
         capacity: int | None = None,
+        *,
+        separate_history: bool = False,
     ) -> ExpertLoadModelState:
         capacity = capacity or active_width
         assert active_width <= capacity
+        combined_history = capacity == active_width and not separate_history
         current_size = num_layers * capacity
         history_size = self.history_size * num_layers * active_width
         storage = torch.zeros(
-            current_size + (history_size if capacity == active_width else 0),
+            current_size + (history_size if combined_history else 0),
             dtype=torch.int32,
             device=self.device,
         )
         current_buffer = storage[:current_size].view(num_layers, capacity)
         if not self.history_size:
             history_storage = None
-        elif capacity == active_width:
+        elif combined_history:
             history_storage = storage[current_size:]
         else:
             history_storage = torch.zeros(
@@ -137,16 +140,24 @@ class ExpertLoadState:
                 self._policy_claims.remove(expired_row)
                 if self.policy_eligibility is not None:
                     self.policy_eligibility[expired_row] = False
-            claimed_rows = self._policy_claims | self._trace_claims
-            row = next(
-                (
-                    (self.history_step + offset) % self.history_size
-                    for offset in range(self.history_size)
-                    if (self.history_step + offset) % self.history_size
-                    not in claimed_rows
-                ),
-                None,
-            )
+            candidate = self.history_step
+            if (
+                candidate not in self._policy_claims
+                and candidate not in self._trace_claims
+            ):
+                row = candidate
+            else:
+                row = next(
+                    (
+                        (candidate + offset) % self.history_size
+                        for offset in range(1, self.history_size)
+                        if (candidate + offset) % self.history_size
+                        not in self._policy_claims
+                        and (candidate + offset) % self.history_size
+                        not in self._trace_claims
+                    ),
+                    None,
+                )
             if row is None:
                 raise RuntimeError("Expert-load history has no reclaimable slot")
             for model_state in self.models:

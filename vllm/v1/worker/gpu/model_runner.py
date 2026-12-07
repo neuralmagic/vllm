@@ -2014,6 +2014,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     finish_eplb_step(
                         self,
                         skip_policy_recording=True,
+                        skip_counter_clear=True,
                         advance_eplb=False,
                         defer_stats_report=paired_dp_dummy,
                     )
@@ -2079,6 +2080,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 finish_eplb_step(
                     self,
                     skip_policy_recording=True,
+                    skip_counter_clear=True,
                     advance_eplb=False,
                 )
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
