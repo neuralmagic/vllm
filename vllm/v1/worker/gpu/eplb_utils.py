@@ -49,6 +49,52 @@ def draft_model_supports_eplb(
     )
 
 
+def finish_eplb_step(
+    model_runner: Any,
+    *,
+    is_dummy: bool = False,
+    is_profile: bool = False,
+    skip_eplb: bool = False,
+    stats_scheduler_step: bool = False,
+    advance_eplb: bool = True,
+    defer_stats_report: bool = False,
+) -> None:
+    stats = getattr(model_runner, "expert_load_stats", None)
+    eplb = model_runner.eplb
+    history_step = eplb.prepare_load_step(
+        is_dummy=is_dummy,
+        is_profile=is_profile,
+        skip_eplb=skip_eplb,
+    )
+    if stats is not None and (not is_dummy or stats_scheduler_step):
+        stats.finish_step(
+            clear_shared=skip_eplb,
+            history_step=history_step,
+            defer_report=defer_stats_report,
+        )
+    if defer_stats_report:
+        model_runner._pending_no_forward_report = True
+    if (
+        stats is not None
+        and eplb.legacy_stats
+        and eplb.state is not None
+        and (not is_dummy or stats_scheduler_step)
+        and not is_profile
+        and not skip_eplb
+        and not defer_stats_report
+    ):
+        if is_dummy:
+            eplb.state.expert_load_state.clear_current()
+        stats.log_legacy_eplb(eplb.state)
+    if skip_eplb:
+        eplb.finish_load_step()
+        return
+    if advance_eplb:
+        eplb.step(is_dummy=is_dummy, is_profile=is_profile if is_dummy else False)
+    else:
+        eplb.finish_load_step()
+
+
 def step_eplb_after(*, is_dummy: bool = False) -> Callable:
     """Step EPLB after a model runner method completes successfully."""
 
@@ -56,8 +102,14 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
         @wraps(fn)
         def wrapper(self: Any, *args, **kwargs) -> Any:
             stats = getattr(self, "expert_load_stats", None)
+            pending_no_forward_report = getattr(
+                self, "_pending_no_forward_report", False
+            )
             try:
-                if kwargs.get("skip_eplb", False):
+                if pending_no_forward_report and is_dummy and self.eplb.legacy_stats:
+                    with self.eplb.suppress(stats_active=False):
+                        result = fn(self, *args, **kwargs)
+                elif kwargs.get("skip_eplb", False):
                     # The router kernel records load before step() is reached.
                     with self.eplb.suppress(
                         stats_active=(stats is not None and stats.recording_enabled)
@@ -69,36 +121,24 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
                 if stats is not None:
                     stats.abort_step()
                 self.eplb.abort_load_step()
+                if pending_no_forward_report:
+                    self._pending_no_forward_report = False
                 raise
 
-            history_step = self.eplb.prepare_load_step(
+            if pending_no_forward_report and is_dummy:
+                if stats is not None:
+                    stats.flush_pending_reports()
+                    if self.eplb.legacy_stats and self.eplb.state is not None:
+                        stats.log_legacy_eplb(self.eplb.state)
+                self._pending_no_forward_report = False
+
+            finish_eplb_step(
+                self,
                 is_dummy=is_dummy,
                 is_profile=kwargs.get("is_profile", False),
                 skip_eplb=kwargs.get("skip_eplb", False),
+                stats_scheduler_step=kwargs.get("stats_scheduler_step", False),
             )
-            if stats is not None and (
-                not is_dummy or kwargs.get("stats_scheduler_step")
-            ):
-                stats.finish_step(
-                    clear_shared=kwargs.get("skip_eplb", False),
-                    history_step=history_step,
-                )
-            if (
-                stats is not None
-                and self.eplb.legacy_stats
-                and self.eplb.state is not None
-                and (not is_dummy or kwargs.get("stats_scheduler_step"))
-                and not kwargs.get("is_profile", False)
-                and not kwargs.get("skip_eplb", False)
-            ):
-                if is_dummy:
-                    self.eplb.state.expert_load_state.clear_current()
-                stats.log_legacy_eplb(self.eplb.state)
-            if kwargs.get("skip_eplb", False):
-                self.eplb.finish_load_step()
-                return result
-            is_profile = kwargs.get("is_profile", False) if is_dummy else False
-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
             return result
 
         return wrapper
@@ -154,6 +194,7 @@ class EPLBController:
                 "tolerance and will be skipped."
             )
         self.legacy_stats = stats_mode == "legacy" and not skip_legacy_stats
+        self.legacy_policy_recording = stats_mode == "legacy"
         self.stats_enabled = stats_mode != "disabled" and not skip_legacy_stats
         self.stats_recording = False
         self._load_step_prepared = False
@@ -210,24 +251,38 @@ class EPLBController:
         self.stats_owner = enabled
         self.stats_recording = False
         if self.state is not None:
-            self.state._update_layer_should_record(
-                log_stats=self.legacy_stats, stats_record=False
-            )
+            self.refresh_recording_gate()
 
     @property
     def history_step(self) -> int | None:
         return self.state.expert_load_window_step if self.state is not None else None
 
     def set_stats_recording(self, enabled: bool) -> None:
-        if self.legacy_stats:
+        if self.legacy_policy_recording:
             enabled = False
         if not self.stats_owner or self.stats_recording == enabled:
             return
         self.stats_recording = enabled
         if self.state is not None:
-            self.state._update_layer_should_record(
-                log_stats=self.legacy_stats, stats_record=enabled
-            )
+            self.refresh_recording_gate()
+
+    def refresh_recording_gate(self) -> None:
+        if self.state is None:
+            return
+        if self.suppressed:
+            should_record = self.state.should_record_tensor
+            if should_record is not None:
+                should_record.fill_(False)
+                self.state._should_record_value = False
+            return
+        self.state._update_layer_should_record(
+            log_stats=self.legacy_policy_recording,
+            stats_record=self.stats_recording,
+        )
+
+    def set_suppressed(self, suppressed: bool) -> None:
+        self.suppressed = suppressed
+        self.refresh_recording_gate()
 
     def prepare_load_step(
         self,
@@ -238,6 +293,10 @@ class EPLBController:
     ) -> int | None:
         self._load_step_prepared = False
         self._load_step_clear = False
+        if self.suppressed:
+            if self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            return None
         if (
             self.state is None
             or not self.parallel_config.enable_eplb
@@ -252,7 +311,7 @@ class EPLBController:
             return None
 
         policy_record = not skip_eplb and self.state._should_record_current_step(
-            log_stats=self.legacy_stats, stats_record=self.stats_recording
+            log_stats=self.legacy_policy_recording
         )
         stats_trace = (
             self.stats_recording
@@ -350,9 +409,11 @@ class EPLBController:
             self.state.start_async_loop()
 
     def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
+        if self.suppressed:
+            self.finish_load_step()
+            return
         if (
             not self.parallel_config.enable_eplb
-            or self.suppressed
             or self.state is None
             or not self._has_registered_models
         ):
@@ -365,7 +426,7 @@ class EPLBController:
         self.state.step(
             is_dummy,
             is_profile,
-            log_stats=self.legacy_stats,
+            log_stats=self.legacy_policy_recording,
             stats_record=self.stats_recording,
             stats_trace=(
                 not is_dummy

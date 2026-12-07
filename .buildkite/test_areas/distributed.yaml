@@ -11,10 +11,12 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/distributed
+  - vllm/v1/worker/expert_load_stats.py
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed
   commands:
+  - pytest -v -s tests/distributed/test_expert_load_stats_collective_order.py
   - pytest -v -s tests/distributed/test_localization.py
   - pytest -v -s tests/distributed/test_comm_ops.py
   - pytest -v -s tests/distributed/test_nvlink_fabric.py

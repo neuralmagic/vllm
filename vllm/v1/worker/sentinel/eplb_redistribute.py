@@ -284,5 +284,6 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
 
     eplb_state.expert_load_state.reset()
     eplb_state.expert_rearrangement_step = 0
+    model_runner.eplb.refresh_recording_gate()
     if model_runner.expert_load_stats is not None:
         model_runner.expert_load_stats.reset_trace_window()

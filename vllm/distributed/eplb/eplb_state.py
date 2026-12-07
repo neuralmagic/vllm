@@ -927,9 +927,7 @@ class EplbState:
                 stage,
             )
 
-    def _should_record_current_step(
-        self, log_stats: bool = False, stats_record: bool = False
-    ) -> bool:
+    def _should_record_current_step(self, log_stats: bool = False) -> bool:
         """Return whether expert-load recording should be enabled this step.
 
         Recording is enabled when we are close to either:
@@ -942,14 +940,14 @@ class EplbState:
         should_record_for_rearrange = steps_remaining <= self.expert_load_window_size
 
         if not log_stats:
-            return should_record_for_rearrange or stats_record
+            return should_record_for_rearrange
 
         log_interval = self.parallel_config.eplb_config.log_balancedness_interval
         steps_until_next_log = (
             log_interval - (self.expert_rearrangement_step % log_interval)
         ) % log_interval
         should_record_for_log = steps_until_next_log <= self.expert_load_window_size
-        return should_record_for_rearrange or should_record_for_log or stats_record
+        return should_record_for_rearrange or should_record_for_log
 
     def _update_layer_should_record(
         self, log_stats: bool = False, stats_record: bool = False
@@ -957,9 +955,8 @@ class EplbState:
         """Update the shared `should_record_tensor` for all layers."""
         if self.should_record_tensor is None:
             return
-        should_record = self._should_record_current_step(
-            log_stats=log_stats, stats_record=stats_record
-        )
+        should_record = self._should_record_current_step(log_stats=log_stats)
+        should_record = should_record or stats_record
         # The value only flips at window edges; skip the per-step fill kernel.
         if should_record != self._should_record_value:
             self.should_record_tensor.fill_(should_record)

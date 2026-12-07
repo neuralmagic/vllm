@@ -135,7 +135,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
-from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.eplb_utils import (
+    EPLBController,
+    finish_eplb_step,
+    step_eplb_after,
+)
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -393,6 +397,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.expert_load_state: ExpertLoadState | None = None
         self.expert_load_stats: ExpertLoadStatsGroup | None = None
+        self._skip_next_dummy_stats_step = False
+        self._pending_no_forward_report = False
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
@@ -1965,6 +1971,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if not dummy_run:
+            self._skip_next_dummy_stats_step = False
+            if self._pending_no_forward_report:
+                if self.expert_load_stats is not None:
+                    self.expert_load_stats.discard_pending_reports()
+                self._pending_no_forward_report = False
         stats = self.expert_load_stats
         stats_step = stats is not None and not dummy_run and not is_profile
         if stats is not None and stats_step:
@@ -1991,8 +2003,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                if stats is not None and stats_step:
-                    stats.finish_step(history_step=self.eplb.history_step)
+                if not is_profile:
+                    paired_dp_dummy = self.parallel_config.data_parallel_size > 1
+                    # The paired dummy advances EPLB's collective clock.
+                    finish_eplb_step(
+                        self,
+                        advance_eplb=False,
+                        defer_stats_report=paired_dp_dummy,
+                    )
+                    self._skip_next_dummy_stats_step = paired_dp_dummy
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
@@ -2050,8 +2069,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            if stats is not None and stats_step:
-                stats.finish_step(history_step=self.eplb.history_step)
+            if not dummy_run and not is_profile:
+                finish_eplb_step(self, advance_eplb=False)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None
@@ -2736,7 +2755,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @eep_eplb_suppressed.setter
     def eep_eplb_suppressed(self, suppressed: bool) -> None:
-        self.eplb.suppressed = suppressed
+        self.eplb.set_suppressed(suppressed)
 
     def setup_eplb_from_mapping(
         self, expanded_physical_to_logical: torch.Tensor

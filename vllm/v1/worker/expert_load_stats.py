@@ -52,11 +52,37 @@ def _trace_history_rows(
     ]
 
 
-def _available_trace_rows(
+def _trace_rows_for_steps(
     step_to_row: dict[int, int], trace_steps: Sequence[int]
-) -> tuple[tuple[int, ...], list[int]]:
-    steps = tuple(step for step in trace_steps if step in step_to_row)
-    return steps, [step_to_row[step] for step in steps]
+) -> list[int | None]:
+    return [step_to_row.get(step) for step in trace_steps]
+
+
+def _copy_trace_rows(
+    destination: torch.Tensor,
+    history: torch.Tensor,
+    rows: Sequence[int | None],
+) -> None:
+    if not rows:
+        return
+    start_row = rows[0]
+    if start_row is not None and all(
+        row == (start_row + index) % history.shape[0] for index, row in enumerate(rows)
+    ):
+        num_values = history[0].numel()
+        copy_expert_load_trace_window[(triton.cdiv(len(rows) * num_values, 256),)](
+            history,
+            destination[1],
+            len(rows),
+            start_row,
+            num_values,
+            history.shape[0],
+            256,
+        )
+        return
+    for index, row in enumerate(rows):
+        if row is not None:
+            destination[index + 1].copy_(history[row])
 
 
 def _trace_drop_details(
@@ -249,7 +275,7 @@ def _reduce_to_ep_leader(
         return True
     torch.distributed.reduce(
         payload,
-        dst=ep_group.ranks[0],
+        group_dst=0,
         group=ep_group.device_group,
     )
     return ep_group.rank_in_group == 0
@@ -1213,6 +1239,7 @@ class ExpertLoadStats:
             None for _ in range(history_size)
         ]
         self.trace_step_to_row: dict[int, int] = {}
+        self.trace_step_generations: dict[int, list[int]] = {}
         self.ep_group: GroupCoordinator | None = None
         self.pending_legacy: deque[
             tuple[int, torch.Event, list[tuple[str, str, torch.Tensor]]]
@@ -1404,6 +1431,7 @@ class ExpertLoadStats:
             )
 
     def abort_step(self) -> None:
+        self.pending_report = None
         if not self.step_pending:
             return
         self.step_pending = False
@@ -1416,6 +1444,7 @@ class ExpertLoadStats:
 
     def reset_trace_window(self) -> None:
         self.trace_step_to_row.clear()
+        self.trace_step_generations.clear()
         self.trace_generations = [None] * len(self.trace_generations)
         self.pending_trace_steps.clear()
         self.counts.zero_()
@@ -1503,12 +1532,13 @@ class ExpertLoadStats:
             if self.load_state is None:
                 assert trace_history is not None
                 trace_destination = trace_history[history_row]
+        trace_write = trace_sample and trace_destination is not None
         finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
             self.counts,
             self.summary,
             trace_destination,
             self.counts.numel(),
-            trace_sample,
+            trace_write,
             256,
             LATEST=report or trace,
             CLEAR_COUNTS=(
@@ -1523,6 +1553,12 @@ class ExpertLoadStats:
                 clear_current=True,
             )
         self.num_valid_tokens.zero_()
+        if trace:
+            self.trace_step_generations[step] = self.step_map_generations
+            first_retained_step = max(1, step - self.config.window_size + 1)
+            for sample_step in tuple(self.trace_step_generations):
+                if sample_step < first_retained_step:
+                    del self.trace_step_generations[sample_step]
         if trace_sample:
             self.trace_generations[history_row] = self.step_map_generations
             if self.shared_trace_history is not None:
@@ -1538,47 +1574,61 @@ class ExpertLoadStats:
                 step, self.config, trace_slot_available=self.current is not None
             )
             assert plan is not None
+            shared_trace_rows: list[int | None] = []
             if self.shared_trace_history is not None:
-                plan_steps, trace_rows = _available_trace_rows(
+                shared_trace_rows = _trace_rows_for_steps(
                     self.trace_step_to_row, plan.trace_steps
                 )
-                plan = _ExpertLoadReportPlan(
-                    plan.report_summary, plan_steps, plan.drop_trace
-                )
+                trace_generations = []
+                for sample_step in plan.trace_steps:
+                    generations = self.trace_step_generations.get(sample_step)
+                    if generations is None:
+                        raise RuntimeError(
+                            "Missing expert-load map generation for trace step"
+                        )
+                    trace_generations.append(generations)
             elif trace:
                 trace_rows = _trace_history_rows(
                     history_row, step, plan.trace_steps, history_size
                 )
+                trace_generations = []
+                for row in trace_rows:
+                    generation = self.trace_generations[row]
+                    if generation is None:
+                        raise RuntimeError(
+                            "Missing expert-load map generation for trace row"
+                        )
+                    trace_generations.append(generation)
             else:
                 trace_rows = []
-            trace_generations = []
-            for row in trace_rows:
-                generation = self.trace_generations[row]
-                if generation is None:
-                    raise RuntimeError(
-                        "Missing expert-load map generation for trace row"
-                    )
-                trace_generations.append(generation)
+                trace_generations = []
             summary_generations = self.step_map_generations
             maps = self._capture_maps(trace_generations, summary_generations)
             self.report_snapshot.zero_()
             self.report_snapshot[0].copy_(self.summary)
             self.summary.zero_()
-            if trace and trace_rows:
+            if trace and plan.trace_steps:
                 assert self.trace_history is not None
-                start_row = trace_rows[0]
-                num_values = self.counts.numel()
-                copy_expert_load_trace_window[
-                    (triton.cdiv(len(plan.trace_steps) * num_values, 256),)
-                ](
-                    self.trace_history,
-                    self.report_snapshot[1],
-                    len(plan.trace_steps),
-                    start_row,
-                    num_values,
-                    history_size,
-                    256,
-                )
+                if self.shared_trace_history is not None:
+                    _copy_trace_rows(
+                        self.report_snapshot,
+                        self.trace_history,
+                        shared_trace_rows,
+                    )
+                else:
+                    start_row = trace_rows[0]
+                    num_values = self.counts.numel()
+                    copy_expert_load_trace_window[
+                        (triton.cdiv(len(plan.trace_steps) * num_values, 256),)
+                    ](
+                        self.trace_history,
+                        self.report_snapshot[1],
+                        len(plan.trace_steps),
+                        start_row,
+                        num_values,
+                        history_size,
+                        256,
+                    )
             if defer_report:
                 self.pending_report = _PendingReport(
                     step, plan, trace_generations, summary_generations, maps
@@ -1956,11 +2006,17 @@ class ExpertLoadStatsGroup:
             tracker.set_valid_tokens(num_tokens)
 
     def finish_step(
-        self, *, clear_shared: bool = False, history_step: int | None = None
+        self,
+        *,
+        clear_shared: bool = False,
+        history_step: int | None = None,
+        defer_report: bool = False,
     ) -> None:
         if len(self.trackers) == 1:
             self.trackers[0].finish_step(
-                clear_shared=clear_shared, history_step=history_step
+                clear_shared=clear_shared,
+                history_step=history_step,
+                defer_report=defer_report,
             )
             return
         for tracker in self.trackers:
@@ -1969,6 +2025,10 @@ class ExpertLoadStatsGroup:
                 history_step=history_step,
                 defer_report=True,
             )
+        if not defer_report:
+            self.flush_pending_reports()
+
+    def flush_pending_reports(self) -> None:
         for report_group in self.report_groups:
             trackers = report_group.trackers
             pending = [tracker.pending_report for tracker in trackers]
@@ -2011,6 +2071,10 @@ class ExpertLoadStatsGroup:
         for tracker in self.trackers:
             tracker.pending_report = None
 
+    def discard_pending_reports(self) -> None:
+        for tracker in self.trackers:
+            tracker.pending_report = None
+
     def flush_trace_window(
         self,
         ep_group: GroupCoordinator | None = None,
@@ -2042,16 +2106,16 @@ class ExpertLoadStatsGroup:
             for tracker in trackers:
                 tracker._drain_writer_for_topology()
 
-            trace_steps = [
-                tuple(sorted(tracker.trace_step_to_row)) for tracker in trace_trackers
-            ]
-            steps = trace_steps[0]
-            if any(steps != other for other in trace_steps[1:]):
+            step_ends = {tracker.iteration for tracker in trace_trackers}
+            window_sizes = {tracker.config.window_size for tracker in trace_trackers}
+            if len(step_ends) != 1 or len(window_sizes) != 1:
                 logger.warning(
                     "Dropping expert-load trace window before Elastic EP resize "
-                    "because model roles have diverged trace steps."
+                    "because model roles have diverged report clocks."
                 )
                 continue
+            step_end = next(iter(step_ends))
+            steps = tuple(_trace_window_steps(step_end, next(iter(window_sizes))))
             if not steps:
                 continue
 
@@ -2062,15 +2126,18 @@ class ExpertLoadStatsGroup:
                     continue
                 generations_for_steps = []
                 assert tracker.trace_history is not None
-                for index, step in enumerate(steps):
-                    row = tracker.trace_step_to_row[step]
-                    generations = tracker.trace_generations[row]
+                for step in steps:
+                    generations = tracker.trace_step_generations.get(step)
                     if generations is None:
                         raise RuntimeError(
-                            "Missing expert-load map generation for trace row"
+                            "Missing expert-load map generation for trace step"
                         )
-                    tracker.report_snapshot[index + 1].copy_(tracker.trace_history[row])
                     generations_for_steps.append(generations)
+                _copy_trace_rows(
+                    tracker.report_snapshot,
+                    tracker.trace_history,
+                    _trace_rows_for_steps(tracker.trace_step_to_row, steps),
+                )
                 trace_generations_by_tracker[id(tracker)] = generations_for_steps
 
             payload = report_group.payload
@@ -2121,6 +2188,7 @@ class ExpertLoadStatsGroup:
                     )
             for tracker in trace_trackers:
                 tracker.trace_step_to_row.clear()
+                tracker.trace_step_generations.clear()
                 tracker.trace_generations = [None] * len(tracker.trace_generations)
                 tracker.pending_trace_steps.clear()
 

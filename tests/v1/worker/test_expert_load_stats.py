@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import EPLBConfig, ParallelConfig
 from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
     resolve_expert_load_stats_mode,
@@ -34,9 +35,9 @@ from vllm.v1.worker.expert_load_stats import (
     ExpertLoadStats,
     ExpertLoadStatsGroup,
     _advance_trace_window,
-    _available_trace_rows,
     _balancedness_range,
     _coalesce_trace_drop_details,
+    _copy_trace_rows,
     _destination_rank_counts,
     _make_report_plan,
     _reduce_to_ep_leader,
@@ -45,8 +46,10 @@ from vllm.v1.worker.expert_load_stats import (
     _static_slot_ownership,
     _trace_drop_details,
     _trace_history_rows,
+    _trace_rows_for_steps,
     _trace_window_steps,
 )
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 
 
 @pytest.mark.parametrize(
@@ -117,6 +120,35 @@ def test_expert_load_state_owns_pass_and_history_lifecycle():
     assert not first.storage.any()
     assert not second.storage.any()
     assert not owner.policy_eligibility.any()
+
+
+def test_suppressed_controller_clears_pass_without_committing():
+    owner = ExpertLoadState(torch.device("cpu"), history_size=2)
+    model_state = owner.add_model(num_layers=1, active_width=2)
+    controller = EPLBController(ParallelConfig(), torch.device("cpu"))
+    controller.prepare_load(owner)
+    controller.set_suppressed(True)
+    model_state.current.fill_(3)
+
+    history_step = controller.prepare_load_step(
+        is_dummy=False, is_profile=False, skip_eplb=False
+    )
+
+    assert history_step is None
+    assert owner.history_step == 0
+    assert not model_state.current.any()
+
+
+def test_legacy_ft_mode_keeps_policy_recording_enabled():
+    parallel_config = ParallelConfig(
+        enable_fault_tolerance=True,
+        eplb_config=EPLBConfig(log_balancedness=True),
+    )
+    controller = EPLBController(parallel_config, torch.device("cpu"))
+
+    assert controller.legacy_policy_recording
+    assert not controller.legacy_stats
+    assert not controller.stats_enabled
 
 
 @pytest.mark.parametrize(
@@ -667,12 +699,64 @@ def test_eplb_counters_and_trace_history_are_reused():
     stats.close()
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("eplb_shares_owner", [False, True])
+def test_owner_backed_trace_finishes_without_a_standalone_destination(
+    tmp_path, eplb_shares_owner
+):
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=100,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    owner = ExpertLoadState(torch.device("cuda"), history_size=2)
+    model_state = owner.add_model(num_layers=1, active_width=2)
+    stats = ExpertLoadStats(
+        config,
+        [0],
+        2,
+        {"ep_rank": 0},
+        torch.device("cuda"),
+        shared_load_buffer=model_state.current,
+        shared_trace_history=model_state.history,
+        load_state=owner,
+        load_model_state=model_state,
+        eplb_shared_load_buffer=eplb_shares_owner,
+    )
+    history_step = (
+        owner.commit_step(policy_record=False, trace_record=True, clear_current=False)
+        if eplb_shares_owner
+        else None
+    )
+
+    stats.end(history_step=history_step)
+    torch.accelerator.synchronize()
+    stats.close()
+
+    assert stats.trace_step_to_row == {1: 0}
+
+
 def test_shared_eplb_history_rows_follow_its_ring_index():
     assert _trace_history_rows(3, 10, [8, 9, 10], 8) == [1, 2, 3]
     assert _trace_history_rows(0, 10, [8, 9, 10], 8) == [6, 7, 0]
-    assert _available_trace_rows({7: 4, 8: 5, 10: 6}, [7, 8, 9, 10]) == (
-        (7, 8, 10),
-        [4, 5, 6],
+    assert _trace_rows_for_steps({7: 4, 8: 5, 10: 6}, [7, 8, 9, 10]) == [
+        4,
+        5,
+        None,
+        6,
+    ]
+
+
+def test_trace_rows_keep_fixed_offsets_when_a_local_step_is_missing():
+    history = torch.tensor([[[1, 2]], [[3, 4]], [[5, 6]]])
+    destination = torch.zeros((5, 1, 2), dtype=torch.int64)
+
+    _copy_trace_rows(destination, history, [1, None, 0])
+
+    torch.testing.assert_close(
+        destination,
+        torch.tensor([[[0, 0]], [[3, 4]], [[0, 0]], [[1, 2]], [[0, 0]]]),
     )
 
 
@@ -693,7 +777,8 @@ def test_ep_reduction_sums_source_owned_small_counts(monkeypatch):
     payload = torch.tensor([[[1]], [[0]]], dtype=torch.int64)
     remote_source_counts = torch.tensor([[[0]], [[1]]], dtype=torch.int64)
 
-    def reduce(value, *, dst, group):
+    def reduce(value, *, group_dst, group):
+        assert group_dst == 0
         value.add_(remote_source_counts)
 
     monkeypatch.setattr(stats_module.torch.distributed, "reduce", reduce)
@@ -704,7 +789,8 @@ def test_ep_reduction_sums_source_owned_small_counts(monkeypatch):
     torch.testing.assert_close(payload, torch.tensor([[[1]], [[1]]]))
 
 
-def test_reports_reduce_once_per_distinct_ep_group(monkeypatch):
+@pytest.mark.parametrize("defer_report", [False, True])
+def test_reports_reduce_once_per_distinct_ep_group(monkeypatch, defer_report):
     from vllm.v1.worker import expert_load_stats as stats_module
 
     report = SimpleNamespace(
@@ -748,7 +834,10 @@ def test_reports_reduce_once_per_distinct_ep_group(monkeypatch):
     reduce = Mock(return_value=True)
     monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
 
-    group.finish_step()
+    group.finish_step(defer_report=defer_report)
+    if defer_report:
+        assert reduce.call_count == 0
+        group.flush_pending_reports()
 
     assert reduce.call_count == 2
     torch.testing.assert_close(
@@ -792,7 +881,9 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path):
         expert_counts=[4],
         shared_trace_history=history,
     )
+    stats.iteration = 8
     stats.trace_step_to_row = {7: 1, 8: 2}
+    stats.trace_step_generations = {7: [0], 8: [0]}
     stats.trace_generations[1] = [0]
     stats.trace_generations[2] = [0]
     group = ExpertLoadStatsGroup([stats])

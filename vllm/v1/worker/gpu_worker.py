@@ -1679,11 +1679,14 @@ class Worker(WorkerBase):
 
     @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self) -> None:
+        skip_stats_step = self.model_runner._skip_next_dummy_stats_step
+        self.model_runner._skip_next_dummy_stats_step = False
+        # A paired no-forward scheduler call already finished this stats step.
         self.model_runner._dummy_run(
             self.model_runner.decode_query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
-            stats_scheduler_step=True,
+            stats_scheduler_step=not skip_stats_step,
             num_active_loras=0,
         )
 
