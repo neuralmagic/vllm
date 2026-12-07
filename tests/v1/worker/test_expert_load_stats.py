@@ -1262,12 +1262,8 @@ def test_flush_after_report_skips_collective_until_next_trace_lookback(
     records = [
         json.loads(line) for line in stats.reporter.path.read_text().splitlines()
     ]
-    assert [record["iteration"] for record in records if "iteration" in record] == [
-        3,
-        3,
-        4,
-        4,
-    ]
+    iterations = [record["iteration"] for record in records if "iteration" in record]
+    assert iterations == [3] * 4 + [4] * 4
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
