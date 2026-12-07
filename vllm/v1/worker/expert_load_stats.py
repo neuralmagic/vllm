@@ -806,17 +806,6 @@ class ExpertLoadStats:
             )
             return None
         tp_rank = get_tp_group().rank_in_group
-        # Replicated routing belongs to TP rank zero. Avoid counters and empty
-        # exports on replicas; SP routing before dispatch owns a local shard.
-        modules = [
-            module
-            for module in modules
-            if tp_rank == 0
-            or (module.moe_config.sp_size > 1 and not module.do_naive_dispatch_combine)
-        ]
-        if not modules:
-            return None
-        layers = [module.layer_id for module in modules]
 
         shared_counts = [
             getattr(_expert_load_layer_state(module), "expert_load_view", None)
@@ -980,17 +969,6 @@ class ExpertLoadStats:
                 shared_load_buffer, max(expert_counts), shared_trace_history
             )
         load_state = load_state_owner if eplb_shared_load_buffer else None
-        if shared_load_buffer is None:
-            load_state = ExpertLoadState(
-                device,
-                config.window_size if config.trace_output_dir else 0,
-                trace_window_size=(
-                    config.window_size if config.trace_output_dir else 0
-                ),
-            )
-            model_state = load_state.add_model(len(modules), max(expert_counts))
-            shared_load_buffer = model_state.current
-            shared_trace_history = model_state.history
         ep_group = get_ep_group()
         slot_owners = []
         for module, expert_count, shared in zip(modules, expert_counts, shared_counts):
@@ -1086,6 +1064,45 @@ class ExpertLoadStats:
                 slot_owners.append(owner_tensor[:expert_count].cpu().numpy())
             else:
                 slot_owners.append(np.asarray(owner_tensor[:expert_count]))
+
+        # Resolve static owners collectively before discarding TP replicas.
+        # Replicated routing belongs to TP rank zero; SP routing before dispatch
+        # owns a local shard.
+        keep = [
+            tp_rank == 0
+            or (module.moe_config.sp_size > 1 and not module.do_naive_dispatch_combine)
+            for module in modules
+        ]
+        if not all(keep):
+            modules = [module for module, include in zip(modules, keep) if include]
+            layers = [module.layer_id for module in modules]
+            shared_counts = [
+                shared for shared, include in zip(shared_counts, keep) if include
+            ]
+            expert_counts = [
+                count for count, include in zip(expert_counts, keep) if include
+            ]
+            physical_maps = [
+                mapping for mapping, include in zip(physical_maps, keep) if include
+            ]
+            slot_owners = [
+                owners for owners, include in zip(slot_owners, keep) if include
+            ]
+        if not modules:
+            return None
+
+        if shared_load_buffer is None:
+            load_state = ExpertLoadState(
+                device,
+                config.window_size if config.trace_output_dir else 0,
+                trace_window_size=(
+                    config.window_size if config.trace_output_dir else 0
+                ),
+            )
+            model_state = load_state.add_model(len(modules), max(expert_counts))
+            shared_load_buffer = model_state.current
+            shared_trace_history = model_state.history
+
         map_states: list[_MapState] = []
         for module, global_to_physical, shared in zip(
             modules, physical_maps, shared_counts
