@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -33,6 +33,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 
 logger = init_logger(__name__)
+
+_MAX_PENDING_DROP_GENERATIONS_PER_LAYER = 2
 
 
 def _trace_window_steps(step: int, window_size: int) -> list[int]:
@@ -81,6 +83,64 @@ def _trace_drop_details(
         }
         for (layer_index, generation), dropped_steps in dropped.items()
     ]
+
+
+def _coalesce_trace_drop_details(
+    pending: list[dict[str, Any]], incoming: Sequence[dict[str, Any]]
+) -> None:
+    """Bound pending writer-drop details while preserving counts and ranges."""
+    for detail in incoming:
+        layer = detail["layer"]
+        generation = detail["map_generation"]
+        reason = detail["reason"]
+        layer_details = [
+            existing
+            for existing in pending
+            if existing["layer"] == layer and existing["reason"] == reason
+        ]
+        existing = next(
+            (
+                record
+                for record in layer_details
+                if record["map_generation"] == generation
+                or record.get("map_generation_range") is not None
+            ),
+            None,
+        )
+        if existing is None:
+            exact_generations = {
+                record["map_generation"]
+                for record in layer_details
+                if "map_generation_range" not in record
+            }
+            if len(exact_generations) < _MAX_PENDING_DROP_GENERATIONS_PER_LAYER:
+                record = dict(detail)
+                record["sample_window"] = dict(detail["sample_window"])
+                pending.append(record)
+                continue
+            existing = dict(detail)
+            existing["sample_window"] = dict(detail["sample_window"])
+            existing["map_generation"] = None
+            existing["map_generation_range"] = {"start": generation, "end": generation}
+            pending.append(existing)
+            continue
+
+        window = existing["sample_window"]
+        new_window = detail["sample_window"]
+        window["step_begin"] = min(window["step_begin"], new_window["step_begin"])
+        window["step_end"] = max(window["step_end"], new_window["step_end"])
+        existing["dropped_iterations"] += detail["dropped_iterations"]
+        if "map_generation_range" in existing:
+            generation_range = existing["map_generation_range"]
+            generation_range["start"] = min(generation_range["start"], generation)
+            generation_range["end"] = max(generation_range["end"], generation)
+        elif existing["map_generation"] != generation:
+            prior_generation = existing["map_generation"]
+            existing["map_generation"] = None
+            existing["map_generation_range"] = {
+                "start": min(prior_generation, generation),
+                "end": max(prior_generation, generation),
+            }
 
 
 @dataclass(frozen=True)
@@ -548,11 +608,8 @@ class ExpertLoadStats:
         modules = []
         for module in model.modules():
             if isinstance(module, DeepGemmMegaMoEExperts):
-                if (
-                    vllm_config.parallel_config.tensor_parallel_size != 1
-                    or vllm_config.parallel_config.data_parallel_size != 1
-                ):
-                    reason = "MegaMoE expert-load stats currently require TP=1 and DP=1"
+                if vllm_config.parallel_config.tensor_parallel_size != 1:
+                    reason = "MegaMoE expert-load stats currently require TP=1"
                     if mode == "explicit":
                         raise ValueError(reason)
                     logger.warning_once(
@@ -562,8 +619,10 @@ class ExpertLoadStats:
                     )
                     return None
                 layer_state = _expert_load_layer_state(module)
-                if layer_state is None or layer_state.expert_load_view is None:
-                    reason = "MegaMoE expert-load stats require active EPLB"
+                if vllm_config.parallel_config.enable_eplb and (
+                    layer_state is None or layer_state.expert_load_view is None
+                ):
+                    reason = "MegaMoE expert-load stats require active EPLB state"
                     if mode == "explicit":
                         raise ValueError(reason)
                     logger.warning_once(
@@ -727,7 +786,14 @@ class ExpertLoadStats:
                 "expert_global_to_physical",
                 getattr(module, "expert_global_to_physical", None),
             )
-            if _expert_load_layer_state(module) is not None and shared is None:
+            if (
+                _expert_load_layer_state(module) is not None
+                and shared is None
+                and not (
+                    isinstance(module, DeepGemmMegaMoEExperts)
+                    and not vllm_config.parallel_config.enable_eplb
+                )
+            ):
                 reason = "EPLB did not expose its physical load view"
                 if mode == "explicit":
                     raise ValueError(f"Expert-load stats require {reason.lower()}")
@@ -763,6 +829,8 @@ class ExpertLoadStats:
                     assert active_window is not None
                     return active_window.shape[-1]
                 return eplb_view.numel()
+            if isinstance(module, DeepGemmMegaMoEExperts):
+                return module.num_experts
             global_to_physical = getattr(
                 getattr(module, "routed_experts", None),
                 "expert_global_to_physical",
@@ -801,6 +869,21 @@ class ExpertLoadStats:
                     reason,
                 )
                 return None
+            if owner_tensor is None and isinstance(module, DeepGemmMegaMoEExperts):
+                local_count = module.num_local_experts
+                if (
+                    local_count * ep_group.world_size != expert_count
+                    or module.experts_start_idx != ep_group.rank_in_group * local_count
+                ):
+                    reason = "MegaMoE expert ranges do not match the EP group"
+                    if mode == "explicit":
+                        raise ValueError(f"Expert-load stats require {reason.lower()}")
+                    logger.warning_once(
+                        "Legacy expert balancedness reporting is unsupported here: %s",
+                        reason,
+                    )
+                    return None
+                owner_tensor = np.repeat(np.arange(ep_group.world_size), local_count)
             if owner_tensor is None:
                 manager = getattr(
                     getattr(module, "routed_experts", None), "expert_map_manager", None
@@ -890,7 +973,20 @@ class ExpertLoadStats:
                 map_states.append((generations, layer_idx, snapshots))
                 continue
             physical_to_logical = [-1] * expert_counts[len(map_states)]
-            if global_to_physical is None:
+            if isinstance(module, DeepGemmMegaMoEExperts):
+                if module.num_logical_experts > len(physical_to_logical):
+                    reason = "MegaMoE logical experts exceed its physical slots"
+                    if mode == "explicit":
+                        raise ValueError(f"Expert-load stats require {reason.lower()}")
+                    logger.warning_once(
+                        "Legacy expert balancedness reporting is unsupported here: %s",
+                        reason,
+                    )
+                    return None
+                physical_to_logical[: module.num_logical_experts] = range(
+                    module.num_logical_experts
+                )
+            elif global_to_physical is None:
                 physical_to_logical = list(range(len(physical_to_logical)))
             else:
                 for logical, physical in enumerate(global_to_physical.cpu().tolist()):
@@ -930,6 +1026,34 @@ class ExpertLoadStats:
         stats.vllm_config = vllm_config
         for index, module in enumerate(modules):
             if shared_counts[index] is not None:
+                continue
+            if isinstance(module, DeepGemmMegaMoEExperts):
+                expert_load_stats = ExpertLoadLayer(
+                    stats.counts[index, : expert_counts[index]],
+                    stats.num_valid_tokens,
+                    ranks["dp_rank"],
+                    ranks["tp_rank"],
+                    1,
+                    False,
+                    physical_maps[index],
+                    stats.record_enabled,
+                )
+                previous_capture = module.capture_fn
+
+                def capture_routed_experts(
+                    topk_ids: torch.Tensor,
+                    *,
+                    previous: Callable[[torch.Tensor], None] | None = previous_capture,
+                    counter: ExpertLoadLayer = expert_load_stats,
+                ) -> None:
+                    if previous is not None:
+                        previous(topk_ids)
+                    counter.record(topk_ids)
+
+                module.capture_fn = capture_routed_experts
+                stats.mega_moe_capture_bindings.append(
+                    (module, previous_capture, capture_routed_experts)
+                )
                 continue
             assert isinstance(module.router, BaseRouter)
             module.router.expert_load_stats = ExpertLoadLayer(
@@ -1091,6 +1215,13 @@ class ExpertLoadStats:
             backend,
             ep_group_size,
         )
+        self.mega_moe_capture_bindings: list[
+            tuple[
+                Any,
+                Callable[[torch.Tensor], None] | None,
+                Callable[[torch.Tensor], None],
+            ]
+        ] = []
         self.closed = False
         if self.legacy_eplb:
             logger.info(
@@ -1476,7 +1607,9 @@ class ExpertLoadStats:
                 if self.pending_summary_step is None:
                     self._warn_trace_drops(dropped_trace_details)
                 else:
-                    self.pending_summary_dropped_details.extend(dropped_trace_details)
+                    _coalesce_trace_drop_details(
+                        self.pending_summary_dropped_details, dropped_trace_details
+                    )
                 return
             if self.pending_summary_step is not None:
                 self.pending_summary_intervals += 1
@@ -1485,7 +1618,9 @@ class ExpertLoadStats:
             self.pending_summary_dropped += self.dropped
             self.pending_summary_generations = summary_generations
             self.pending_summary_maps = maps
-            self.pending_summary_dropped_details.extend(dropped_trace_details)
+            _coalesce_trace_drop_details(
+                self.pending_summary_dropped_details, dropped_trace_details
+            )
             return
 
         queue_previous = self.pending_summary_step is not None
@@ -1524,7 +1659,9 @@ class ExpertLoadStats:
             slot.dropped_trace_details = dropped_trace_details
         if queue_previous and not plan.report_summary:
             slot.dropped += self.dropped
-            slot.dropped_trace_details.extend(dropped_trace_details)
+            _coalesce_trace_drop_details(
+                slot.dropped_trace_details, dropped_trace_details
+            )
         self._flush(slot)
         if queue_previous and plan.report_summary:
             self.pending_summary.copy_(payload[0])
@@ -1532,7 +1669,10 @@ class ExpertLoadStats:
             self.pending_summary_dropped = self.dropped
             self.pending_summary_generations = summary_generations
             self.pending_summary_maps = maps
-            self.pending_summary_dropped_details = dropped_trace_details
+            self.pending_summary_dropped_details = []
+            _coalesce_trace_drop_details(
+                self.pending_summary_dropped_details, dropped_trace_details
+            )
 
     @staticmethod
     def _warn_trace_drops(details: list[dict[str, Any]]) -> None:
@@ -1669,6 +1809,10 @@ class ExpertLoadStats:
                 if slot.future is not None:
                     slot.future.result()
         finally:
+            for module, previous, installed in self.mega_moe_capture_bindings:
+                if module.capture_fn is installed:
+                    module.capture_fn = previous
+            self.mega_moe_capture_bindings.clear()
             self.executor.shutdown(wait=True)
             self.closed = True
 

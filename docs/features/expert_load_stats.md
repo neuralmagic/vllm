@@ -66,13 +66,19 @@ The asynchronous writer is bounded and does not block inference. Under writer
 backpressure, trace rows can be dropped while the latest summary is retained or
 coalesced. `vllm.expert_load.trace_dropped` records identify the layer, map
 generation, affected step window, and whether the map snapshot was unavailable
-or writer backpressure dropped the detail. At most the active map and two old
-map generations are retained per layer.
+or writer backpressure dropped the detail. While a writer is blocked, pending
+drop details retain at most two generations per layer. Further generations are
+coalesced into a record with `map_generation: null` and a
+`map_generation_range`; `dropped_iterations` remains the exact total. At most
+the active map and two old map generations are retained per layer.
 
 ## Support and lifecycle
 
 Explicit collection currently requires CUDA, expert parallelism with EP size
-greater than one, and an all-to-all backend and physical map supported by EPLB.
+greater than one, and an EPLB-compatible all-to-all backend with either static
+placement or an active EPLB map.
+DeepGEMM MegaMoE is supported with TP=1 and a DP-backed EP group, including
+static placement when EPLB is disabled.
 Collection is not supported with ubatching, context parallelism, LoRA, EC
 transfer, KV-sharing fast prefill, or adaptive verification. The `moonep` and
 `passthrough` all-to-all backends are unsupported. Unsupported explicit

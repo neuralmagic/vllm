@@ -34,6 +34,7 @@ from vllm.v1.worker.expert_load_stats import (
     _advance_trace_window,
     _available_trace_rows,
     _balancedness_range,
+    _coalesce_trace_drop_details,
     _destination_rank_counts,
     _make_report_plan,
     _reduce_to_ep_leader,
@@ -323,6 +324,33 @@ def test_trace_drop_details_identify_layer_generation_and_window():
             "reason": "writer_backpressure",
         },
     ]
+
+
+def test_pending_trace_drop_details_bound_generations_and_preserve_counts():
+    pending: list[dict[str, Any]] = []
+    for step in range(10_000):
+        generation = step % 7
+        _coalesce_trace_drop_details(
+            pending,
+            [
+                {
+                    "layer": 7,
+                    "map_generation": generation,
+                    "sample_window": {"step_begin": step + 1, "step_end": step + 1},
+                    "dropped_iterations": 1,
+                    "reason": "writer_backpressure",
+                }
+            ],
+        )
+
+    assert len(pending) == 3
+    assert sum(detail["dropped_iterations"] for detail in pending) == 10_000
+    assert [detail["map_generation"] for detail in pending[:2]] == [0, 1]
+    overflow = pending[2]
+    assert overflow["map_generation"] is None
+    assert overflow["map_generation_range"] == {"start": 2, "end": 6}
+    assert overflow["dropped_iterations"] == 7_142
+    assert overflow["sample_window"] == {"step_begin": 3, "step_end": 10_000}
 
 
 def test_reporter_emits_drop_detail_when_map_snapshot_is_unavailable(tmp_path):

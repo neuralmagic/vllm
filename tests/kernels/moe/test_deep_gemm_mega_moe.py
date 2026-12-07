@@ -91,6 +91,7 @@ def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
 
 
 def test_expert_load_stats_registers_mega_moe_shared_eplb_provider(monkeypatch):
+    from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.expert_load import ExpertLoadStatsConfig
     from vllm.v1.worker import expert_load_stats as stats_module
     from vllm.v1.worker.expert_load_stats import ExpertLoadStats
@@ -122,7 +123,6 @@ def test_expert_load_stats_registers_mega_moe_shared_eplb_provider(monkeypatch):
         state.map_generations = [0]
         state.map_snapshots = [{0: (0, 1, 2, 3)}]
 
-    monkeypatch.setattr(ExpertLoadStats, "validate", lambda _: None)
     ep_group = SimpleNamespace(rank_in_group=0, world_size=2)
     for name, rank in (("get_tp_group", 0), ("get_pp_group", 0)):
         monkeypatch.setattr(
@@ -139,16 +139,14 @@ def test_expert_load_stats_registers_mega_moe_shared_eplb_provider(monkeypatch):
 
     monkeypatch.setattr(ExpertLoadStats, "__init__", capture_init)
     model = torch.nn.ModuleList([experts])
-    vllm_config = SimpleNamespace(
+    vllm_config = VllmConfig(
         expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
-        parallel_config=SimpleNamespace(
-            eplb_config=SimpleNamespace(
-                log_balancedness=False, log_balancedness_interval=1
-            ),
+        parallel_config=ParallelConfig(
             tensor_parallel_size=1,
-            data_parallel_size=1,
-            data_parallel_rank=0,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
             enable_eplb=True,
+            all2all_backend="deepep_high_throughput",
         ),
     )
 
@@ -158,6 +156,58 @@ def test_expert_load_stats_registers_mega_moe_shared_eplb_provider(monkeypatch):
     assert registered["layers"] == [0]
     assert stats.counts is load_buffer
     assert stats.shared_counts[0] is experts.eplb_state.expert_load_view
+
+
+def test_expert_load_stats_records_mega_moe_without_eplb(monkeypatch):
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.v1.worker import expert_load_stats as stats_module
+    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+
+    device = torch.device("cuda")
+    with device:
+        experts = _make_experts(
+            num_experts=4,
+            num_local_experts=2,
+            experts_start_idx=0,
+            num_logical_experts=4,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=128,
+            prefix="model.layers.0.moe.experts",
+        )
+
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2)
+    for name, rank in (("get_tp_group", 0), ("get_pp_group", 0)):
+        monkeypatch.setattr(
+            stats_module, name, lambda rank=rank: SimpleNamespace(rank_in_group=rank)
+        )
+    monkeypatch.setattr(stats_module, "get_ep_group", lambda: ep_group)
+    vllm_config = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True, log_interval=1),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="deepep_high_throughput",
+        ),
+    )
+
+    stats = ExpertLoadStats.create(vllm_config, torch.nn.ModuleList([experts]), device)
+
+    assert stats is not None
+    assert stats.shared_counts == [None]
+    assert experts.capture_fn is not None
+    assert stats.slot_owners[0].tolist() == [0, 0, 1, 1]
+    stats.active = True
+    stats.begin_step(2)
+    experts.capture_fn(torch.tensor([[0, 1], [3, 3]], dtype=torch.int64, device=device))
+    torch.testing.assert_close(
+        stats.counts[0], torch.tensor([1, 1, 0, 2], dtype=torch.int64, device=device)
+    )
+    stats.abort_step()
+    stats.close()
+    assert experts.capture_fn is None
 
 
 def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
