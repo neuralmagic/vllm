@@ -3,6 +3,7 @@
 
 from datetime import timedelta
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -41,6 +42,7 @@ def _deferred_stats_reduce_worker(rank: int, init_method: str) -> None:
             2,
             {"ep_rank": rank},
             device,
+            slot_owners=[np.array([0, 1])],
             ep_group_size=world_size,
         )
         stats.ep_group = ep_group
