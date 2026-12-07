@@ -55,6 +55,35 @@ from vllm.v1.worker.expert_load_stats import (
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
 
 
+def _make_shared_trace_stats(
+    config: ExpertLoadStatsConfig,
+    layers: list[int],
+    num_experts: int,
+    ranks: dict[str, int],
+    device: torch.device,
+    model_role: str = "target",
+) -> ExpertLoadStats:
+    owner = ExpertLoadState(
+        device,
+        history_size=config.window_size + 1,
+        trace_window_size=config.window_size,
+    )
+    model_state = owner.add_model(len(layers), num_experts)
+    return ExpertLoadStats(
+        config,
+        layers,
+        num_experts,
+        ranks,
+        device,
+        expert_counts=[num_experts] * len(layers),
+        shared_load_buffer=model_state.current,
+        shared_trace_history=model_state.history,
+        load_state=owner,
+        load_model_state=model_state,
+        model_role=model_role,
+    )
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -933,6 +962,7 @@ def test_owner_backed_trace_finishes_without_a_standalone_destination(
         eplb_shared_load_buffer=eplb_shares_owner,
     )
     stats.warmup()
+    stats.recording_enabled = True
     history_step = (
         owner.commit_step(policy_record=False, trace_record=True, clear_current=False)
         if eplb_shares_owner
@@ -1112,29 +1142,19 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path, monkeypat
         window_size=2,
         trace_output_dir=str(tmp_path),
     )
-    history = torch.tensor(
-        [[[0, 0, 0, 0]], [[1, 2, 0, 0]], [[0, 3, 0, 0]]],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    stats = ExpertLoadStats(
+    stats = _make_shared_trace_stats(
         config,
         [12],
         4,
         {"dp_rank": 0, "tp_rank": 0},
         torch.device("cuda"),
-        expert_counts=[4],
-        shared_trace_history=history,
     )
-    dummy_history = torch.zeros_like(history)
-    dummy_stats = ExpertLoadStats(
+    dummy_stats = _make_shared_trace_stats(
         config,
         [13],
         4,
         {"dp_rank": 0, "tp_rank": 0},
         torch.device("cuda"),
-        expert_counts=[4],
-        shared_trace_history=dummy_history,
         model_role="draft",
     )
     stats.active = True
@@ -1157,7 +1177,7 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path, monkeypat
     assert (
         stats.trace_step_generations == dummy_stats.trace_step_generations == {3: [0]}
     )
-    assert stats.trace_step_to_row == {3: 2}
+    assert stats.trace_step_to_row == {3: 0}
     assert dummy_stats.trace_step_to_row == {}
 
     group.flush_trace_window()
@@ -1213,15 +1233,12 @@ def test_flush_after_report_skips_collective_until_next_trace_lookback(
         window_size=2,
         trace_output_dir=str(tmp_path),
     )
-    history = torch.zeros((3, 1, 4), dtype=torch.int32, device="cuda")
-    stats = ExpertLoadStats(
+    stats = _make_shared_trace_stats(
         config,
         [12],
         4,
         {"dp_rank": 0, "tp_rank": 0},
         torch.device("cuda"),
-        expert_counts=[4],
-        shared_trace_history=history,
     )
     stats.active = True
     group = ExpertLoadStatsGroup([stats])
@@ -1261,15 +1278,12 @@ def test_shutdown_flush_skips_cross_dp_trace_group(tmp_path):
         window_size=1,
         trace_output_dir=str(tmp_path),
     )
-    history = torch.tensor([[[1, 2, 0, 0]]], dtype=torch.int32, device="cuda")
-    stats = ExpertLoadStats(
+    stats = _make_shared_trace_stats(
         config,
         [12],
         4,
         {"dp_rank": 0, "tp_rank": 0},
         torch.device("cuda"),
-        expert_counts=[4],
-        shared_trace_history=history,
     )
     stats.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=2)
