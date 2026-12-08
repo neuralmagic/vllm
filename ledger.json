@@ -1,19 +1,20 @@
 {
- "head": "6c22c50e23c20b2fe80ee912246b2e1a377a91ec",
- "kernels": {
-  "_C.gelu_and_mul": [
-   "5b0adb7920ce1833",
-   "clean"
-  ],
-  "_C.silu_and_mul": [
-   "5b0adb7920ce1833",
-   "clean"
-  ],
-  "_moe_C.moe_align_block_size": [
-   "1da3dc336c8c1aa6",
-   "failed",
-   1
-  ]
- },
- "version": 1
+  "head": "6c22c50e23c20b2fe80ee912246b2e1a377a91ec",
+  "kernels": {
+    "_C.gelu_and_mul": [
+      "5b0adb7920ce1833",
+      "clean"
+    ],
+    "_C.silu_and_mul": [
+      "5b0adb7920ce1833",
+      "clean"
+    ],
+    "_moe_C.moe_align_block_size": [
+      "1da3dc336c8c1aa6",
+      "fix_proposed",
+      0,
+      180
+    ]
+  },
+  "version": 1
 }
