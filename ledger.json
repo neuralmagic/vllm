@@ -1,0 +1,26 @@
+{
+ "head": "0123456789abcdef0123456789abcdef01234567",
+ "kernels": {
+  "_C.fused_add_rms_norm": [
+   "d-fused_add_rms_norm",
+   "clean"
+  ],
+  "_C.gelu_and_mul": [
+   "d-gelu_and_mul",
+   "clean"
+  ],
+  "_C.reshape_and_cache": [
+   "d-reshape_and_cache",
+   "duplicate"
+  ],
+  "_C.rms_norm": [
+   "d-rms_norm",
+   "clean"
+  ],
+  "_C.rotary_embedding": [
+   "d-rotary_embedding",
+   "clean"
+  ]
+ },
+ "version": 1
+}
