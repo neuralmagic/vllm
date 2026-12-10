@@ -1,5 +1,5 @@
 {
- "head": "12ce625362892a75f3fadb6876f8dfdb5a855d2b",
+ "head": "f540f85790789cf5e1921fbbce71c891c95d8f9e",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -13,10 +13,27 @@
    "e5e63d2e7f7857d3",
    "clean"
   ],
-  "_C.cutlass_encode_and_reorder_int4b": [
-   "0fd21b194f71c3cb",
+  "_C.cooperative_topk": [
+   "38948939bc2d3527",
    "failed",
    1
+  ],
+  "_C.cutlass_encode_and_reorder_int4b": [
+   "0fd21b194f71c3cb",
+   "unsupported",
+   1
+  ],
+  "_C.cutlass_encode_and_reorder_int4b_grouped": [
+   "ba4acd09fe27b597",
+   "unsupported"
+  ],
+  "_C.cutlass_moe_mm": [
+   "74d9feddc9fc5cb0",
+   "clean"
+  ],
+  "_C.cutlass_mxfp4_group_mm": [
+   "72aca54a9a1a80c2",
+   "unsupported"
   ],
   "_C.gelu_and_mul": [
    "5b0adb7920ce1833",
