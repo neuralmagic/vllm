@@ -359,6 +359,19 @@ class OnlineQuantizationConfig(QuantizationConfig):
             spec's `fields_set` is not user input.
 
         """
+        resolved = self._resolve_quant_method(layer_cls, prefix)
+        return resolved[0] if resolved is not None else None
+
+    def _resolve_quant_method(
+        self, layer_cls: type[torch.nn.Module], prefix: str
+    ) -> (
+        tuple[
+            tuple[OnlineQuantizationSource, str, str | None, QuantSpec, type],
+            QuantSpec,
+        ]
+        | None
+    ):
+        """Resolve the method and retain the original, unnormalized spec."""
         quant_spec: QuantSpec | None
         if self.args.targets is not None:
             resolved_pattern = self._resolve_targets_quant_method_metadata(
@@ -406,7 +419,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "`int8_per_channel_static` or `int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
-        quant_spec = QuantSpec(
+        resolved_spec = QuantSpec(
             weight=quant_spec.weight,
             activation=quant_method_cls.resolve_activation_quant_key(
                 quant_spec.activation
@@ -418,7 +431,10 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # `InputHadamardLinearMethod`.
             hadamard_size=quant_spec.hadamard_size,
         )
-        return source, quant_key_str, target_pattern, quant_spec, quant_method_cls
+        return (
+            (source, quant_key_str, target_pattern, resolved_spec, quant_method_cls),
+            quant_spec,
+        )
 
     def _resolve_targets_quant_method_metadata(
         self, prefix: str, layer_cls: type[torch.nn.Module]
@@ -504,29 +520,15 @@ class OnlineQuantizationConfig(QuantizationConfig):
             table,
         )
 
-    def get_activation_override(
-        self, layer_cls: type[torch.nn.Module], prefix: str
-    ) -> QuantSpec | None:
-        """Return this layer's explicit activation override, including `null`."""
-        if self.args.targets is not None:
-            matched = self._resolve_targets_quant_method_metadata(prefix, layer_cls)
-            spec = matched[3] if matched is not None else None
-        elif issubclass(layer_cls, RoutedExperts):
-            spec = self.args.moe
-        elif issubclass(layer_cls, (LinearBase, ParallelLMHead)):
-            spec = self.args.linear
-        else:
-            return None
-        return spec if spec is not None and "activation" in spec.fields_set else None
-
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
         # `targets` takes precedence over `moe` and `linear` and is exclusive.
-        resolved = self.resolve_quant_method_cls(type(layer), prefix)
+        resolved = self._resolve_quant_method(type(layer), prefix)
         if resolved is not None:
+            metadata, original_spec = resolved
             source, quant_key_str, target_pattern, quant_spec, quant_method_cls = (
-                resolved
+                metadata
             )
             self.quantized_layers[prefix] = (
                 source.value,
@@ -549,9 +551,9 @@ class OnlineQuantizationConfig(QuantizationConfig):
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, OnlineMoEMethodBase)
                 if quant_method_cls is Mxfp4OnlineMoEMethod:
-                    # The normalized spec also marks an inferred default explicit.
-                    override = self.get_activation_override(type(layer), prefix)
-                    with layer_target_spec_scope(override):
+                    # Only the original spec distinguishes omitted activation
+                    # from an explicit request (including null).
+                    with layer_target_spec_scope(original_spec):
                         return quant_method_cls(moe=layer.moe_config, **kwargs)
                 return quant_method_cls(moe=layer.moe_config, **kwargs)
 
