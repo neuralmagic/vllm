@@ -16,7 +16,7 @@
   "_C.cooperative_topk": [
    "38948939bc2d3527",
    "failed",
-   1
+   2
   ],
   "_C.cutlass_encode_and_reorder_int4b": [
    "0fd21b194f71c3cb",
