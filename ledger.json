@@ -1,5 +1,5 @@
 {
- "head": "f540f85790789cf5e1921fbbce71c891c95d8f9e",
+ "head": "88e210375ec5d9ec15e8f73c6b9d51ac8fa4a728",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -16,7 +16,7 @@
   "_C.cooperative_topk": [
    "38948939bc2d3527",
    "failed",
-   2
+   3
   ],
   "_C.cutlass_encode_and_reorder_int4b": [
    "0fd21b194f71c3cb",
@@ -34,6 +34,23 @@
   "_C.cutlass_mxfp4_group_mm": [
    "72aca54a9a1a80c2",
    "unsupported"
+  ],
+  "_C.cutlass_pack_scale_fp8": [
+   "0fd21b194f71c3cb",
+   "unsupported"
+  ],
+  "_C.cutlass_scaled_fp4_mm": [
+   "b88caba60d87c5c9",
+   "failed",
+   1
+  ],
+  "_C.cutlass_scaled_mm": [
+   "74d9feddc9fc5cb0",
+   "clean"
+  ],
+  "_C.cutlass_scaled_mm_azp": [
+   "74d9feddc9fc5cb0",
+   "clean"
   ],
   "_C.gelu_and_mul": [
    "5b0adb7920ce1833",
