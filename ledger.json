@@ -42,7 +42,7 @@
   "_C.cutlass_scaled_fp4_mm": [
    "b88caba60d87c5c9",
    "failed",
-   1
+   2
   ],
   "_C.cutlass_scaled_mm": [
    "74d9feddc9fc5cb0",
@@ -50,6 +50,22 @@
   ],
   "_C.cutlass_scaled_mm_azp": [
    "74d9feddc9fc5cb0",
+   "clean"
+  ],
+  "_C.cutlass_w4a8_mm": [
+   "0fd21b194f71c3cb",
+   "unsupported"
+  ],
+  "_C.cutlass_w4a8_moe_mm": [
+   "ba4acd09fe27b597",
+   "unsupported"
+  ],
+  "_C.dynamic_per_token_scaled_fp8_quant": [
+   "0c11fac3901d1c49",
+   "clean"
+  ],
+  "_C.dynamic_scaled_fp8_quant": [
+   "0c11fac3901d1c49",
    "clean"
   ],
   "_C.gelu_and_mul": [
