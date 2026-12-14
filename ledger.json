@@ -84,6 +84,30 @@
    "04659be92c52f30d",
    "clean"
   ],
+  "_C.fused_add_rms_norm_static_fp8_quant": [
+   "2eee8f7902fb5b40",
+   "clean"
+  ],
+  "_C.fused_deepseek_v4_kv_rope_insert": [
+   "392ed361e02678ef",
+   "failed",
+   1
+  ],
+  "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert": [
+   "392ed361e02678ef",
+   "failed",
+   1
+  ],
+  "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert": [
+   "392ed361e02678ef",
+   "failed",
+   1
+  ],
+  "_C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert": [
+   "392ed361e02678ef",
+   "failed",
+   1
+  ],
   "_C.gelu_and_mul": [
    "5b0adb7920ce1833",
    "clean"
