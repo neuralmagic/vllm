@@ -1,5 +1,5 @@
 {
- "head": "88e210375ec5d9ec15e8f73c6b9d51ac8fa4a728",
+ "head": "f44aa3f3bc34fa2a67d46e48c1764f2bb2f7ae67",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -91,22 +91,26 @@
   "_C.fused_deepseek_v4_kv_rope_insert": [
    "392ed361e02678ef",
    "failed",
-   1
+   2
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert": [
    "392ed361e02678ef",
    "failed",
-   1
+   2
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert": [
    "392ed361e02678ef",
    "failed",
-   1
+   2
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert": [
    "392ed361e02678ef",
    "failed",
-   1
+   2
+  ],
+  "_C.fused_minimax_m3_qknorm_rope_kv_insert": [
+   "bf91f0f8e4c3b3f4",
+   "clean"
   ],
   "_C.gelu_and_mul": [
    "5b0adb7920ce1833",
