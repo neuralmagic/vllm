@@ -1,5 +1,5 @@
 {
- "head": "b6d55ee1f4109d894c8546ce50803ec4a669a2a6",
+ "head": "62ff14d72015883b4718576dce9025cb34f6223a",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -90,29 +90,29 @@
   ],
   "_C.fused_deepseek_v4_kv_rope_insert": [
    "392ed361e02678ef",
-   "infra",
-   2,
+   "failed",
+   3,
    null,
    1
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert": [
    "392ed361e02678ef",
-   "infra",
-   2,
+   "failed",
+   3,
    null,
    1
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert": [
    "392ed361e02678ef",
-   "infra",
-   2,
+   "failed",
+   3,
    null,
    1
   ],
   "_C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert": [
    "392ed361e02678ef",
-   "infra",
-   2,
+   "failed",
+   3,
    null,
    1
   ],
@@ -122,7 +122,7 @@
   ],
   "_C.fused_mqa_topk_prefill": [
    "e3efcea7aa346d00",
-   "infra",
+   "unsupported",
    0,
    null,
    1
