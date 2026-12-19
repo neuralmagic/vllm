@@ -151,6 +151,26 @@
    "5170e9bf3ff11086",
    "clean"
   ],
+  "_C.gelu_quick": [
+   "5170e9bf3ff11086",
+   "clean"
+  ],
+  "_C.gelu_tanh_and_mul": [
+   "5170e9bf3ff11086",
+   "clean"
+  ],
+  "_C.get_cutlass_moe_mm_data": [
+   "fc0bb967cc895888",
+   "unsupported"
+  ],
+  "_C.gptq_marlin_repack": [
+   "e2e8b496b3be136e",
+   "clean"
+  ],
+  "_C.gptq_shuffle": [
+   "dd7cdb594747e80f",
+   "clean"
+  ],
   "_C.silu_and_mul": [
    "5b0adb7920ce1833",
    "clean"
