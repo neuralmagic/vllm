@@ -178,7 +178,7 @@
   "_C.hy_v4_ihc_boundary": [
    "ecca575588ad7527",
    "failed",
-   1
+   2
   ],
   "_C.machete_mm": [
    "dfdca9cbb7c04437",
@@ -191,7 +191,19 @@
   "_C.marlin_gemm": [
    "0823886214a7df24",
    "failed",
-   1
+   2
+  ],
+  "_C.masked_moe_activation": [
+   "5170e9bf3ff11086",
+   "clean"
+  ],
+  "_C.minimax_allreduce_rms_qk": [
+   "53efea43daa05892",
+   "clean"
+  ],
+  "_C.mul_and_silu": [
+   "5170e9bf3ff11086",
+   "clean"
   ],
   "_C.silu_and_mul": [
    "5b0adb7920ce1833",
