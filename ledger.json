@@ -1,5 +1,5 @@
 {
- "head": "a6768a2ac6de2f22e2f4e48140feda967ecb6cac",
+ "head": "a60fea0f38ca2b7b02f14448c9c398edd2e7174c",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -175,10 +175,10 @@
    "3d508d76f853bd75",
    "duplicate"
   ],
-  "_C.hy_v4_ihc_boundary": [
-   "ecca575588ad7527",
+  "_C.ihc_boundary": [
+   "1ca5951b467b7430",
    "failed",
-   2
+   1
   ],
   "_C.machete_mm": [
    "dfdca9cbb7c04437",
@@ -191,7 +191,7 @@
   "_C.marlin_gemm": [
    "0823886214a7df24",
    "failed",
-   2
+   3
   ],
   "_C.masked_moe_activation": [
    "5170e9bf3ff11086",
@@ -204,6 +204,18 @@
   "_C.mul_and_silu": [
    "5170e9bf3ff11086",
    "clean"
+  ],
+  "_C.mxfp4_experts_quant": [
+   "77087c6e56e08a30",
+   "unsupported"
+  ],
+  "_C.octave_cache_store": [
+   "df0200277b5d4265",
+   "unsupported"
+  ],
+  "_C.octave_decode": [
+   "df0200277b5d4265",
+   "unsupported"
   ],
   "_C.silu_and_mul": [
    "5b0adb7920ce1833",
