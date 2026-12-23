@@ -1,5 +1,5 @@
 {
- "head": "a60fea0f38ca2b7b02f14448c9c398edd2e7174c",
+ "head": "cf61f36e420cdf2026ddbf9173e99c9786fc30da",
  "kernels": {
   "_C.apply_repetition_penalties_": [
    "5094d1fe19f69858",
@@ -178,7 +178,7 @@
   "_C.ihc_boundary": [
    "1ca5951b467b7430",
    "failed",
-   1
+   2
   ],
   "_C.machete_mm": [
    "dfdca9cbb7c04437",
@@ -214,6 +214,22 @@
    "unsupported"
   ],
   "_C.octave_decode": [
+   "df0200277b5d4265",
+   "unsupported"
+  ],
+  "_C.octave_decode_sparse": [
+   "df0200277b5d4265",
+   "unsupported"
+  ],
+  "_C.octave_prefill": [
+   "1ca813076e691321",
+   "unsupported"
+  ],
+  "_C.octave_rotate": [
+   "df0200277b5d4265",
+   "unsupported"
+  ],
+  "_C.octave_window_store": [
    "df0200277b5d4265",
    "unsupported"
   ],
