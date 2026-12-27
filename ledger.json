@@ -286,7 +286,7 @@
   "_C.silu_and_mul_nvfp4_quant": [
    "cf9f377718f8a2c5",
    "failed",
-   1
+   2
   ],
   "_C.silu_and_mul_per_block_quant": [
    "bec90c9574f67c2e",
@@ -294,6 +294,22 @@
   ],
   "_C.silu_and_mul_quant": [
    "36e61e3061f0fc47",
+   "clean"
+  ],
+  "_C.silu_and_mul_with_clamp": [
+   "29426168770bec3f",
+   "clean"
+  ],
+  "_C.sm100_cutlass_mla_decode": [
+   "aa95abef707daeee",
+   "unsupported"
+  ],
+  "_C.static_scaled_fp8_quant": [
+   "7052e52ffd0efc1b",
+   "clean"
+  ],
+  "_C.static_scaled_int8_quant": [
+   "aea9123accdc1334",
    "clean"
   ],
   "_moe_C.moe_align_block_size": [
