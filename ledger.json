@@ -328,6 +328,26 @@
    "87153f0ed517d811",
    "clean"
   ],
+  "_C.vocab_parallel_embedding": [
+   "059f5315fe5f8893",
+   "clean"
+  ],
+  "_C_cache_ops.concat_and_cache_mla": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.concat_and_cache_mla_grouped": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.concat_and_cache_mla_rope_fused": [
+   "811c8290cdc89567",
+   "clean"
+  ],
+  "_C_cache_ops.concat_mla_q": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
   "_moe_C.moe_align_block_size": [
    "1da3dc336c8c1aa6",
    "fix_proposed",
