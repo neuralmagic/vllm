@@ -348,6 +348,27 @@
    "032e6d35b3aef6b2",
    "clean"
   ],
+  "_C_cache_ops.convert_fp8": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.cp_gather_and_upconvert_fp8_kv_cache": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.cp_gather_and_upconvert_nvfp4_kv_cache": [
+   "032e6d35b3aef6b2",
+   "unsupported"
+  ],
+  "_C_cache_ops.cp_gather_cache": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.cp_gather_indexer_k_quant_cache": [
+   "032e6d35b3aef6b2",
+   "failed",
+   1
+  ],
   "_moe_C.moe_align_block_size": [
    "1da3dc336c8c1aa6",
    "fix_proposed",
