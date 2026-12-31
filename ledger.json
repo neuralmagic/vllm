@@ -367,7 +367,23 @@
   "_C_cache_ops.cp_gather_indexer_k_quant_cache": [
    "032e6d35b3aef6b2",
    "failed",
-   1
+   2
+  ],
+  "_C_cache_ops.gather_and_maybe_dequant_cache": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.indexer_k_quant_and_cache": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.reshape_and_cache": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.reshape_and_cache_flash": [
+   "032e6d35b3aef6b2",
+   "clean"
   ],
   "_moe_C.moe_align_block_size": [
    "1da3dc336c8c1aa6",
