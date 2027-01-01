@@ -367,7 +367,7 @@
   "_C_cache_ops.cp_gather_indexer_k_quant_cache": [
    "032e6d35b3aef6b2",
    "failed",
-   2
+   3
   ],
   "_C_cache_ops.gather_and_maybe_dequant_cache": [
    "032e6d35b3aef6b2",
@@ -383,6 +383,22 @@
   ],
   "_C_cache_ops.reshape_and_cache_flash": [
    "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_C_cache_ops.swap_blocks": [
+   "032e6d35b3aef6b2",
+   "clean"
+  ],
+  "_moe_C.batched_moe_align_block_size": [
+   "fe758567b384e459",
+   "clean"
+  ],
+  "_moe_C.grouped_topk": [
+   "6b4d0d4853aee5e6",
+   "clean"
+  ],
+  "_moe_C.lut_b_moe_gemm": [
+   "374afb93f0690e33",
    "clean"
   ],
   "_moe_C.moe_align_block_size": [
