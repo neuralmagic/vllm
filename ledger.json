@@ -406,6 +406,26 @@
    "fix_proposed",
    0,
    180
+  ],
+  "_moe_C.moe_sum": [
+   "fe758567b384e459",
+   "clean"
+  ],
+  "_moe_C.muse_spark_routing": [
+   "cda4eb790c33e648",
+   "clean"
+  ],
+  "_moe_C.shuffle_rows": [
+   "b6c9b8e18f83d25c",
+   "clean"
+  ],
+  "_moe_C.topk_sigmoid": [
+   "76bd3fe2224c1f78",
+   "clean"
+  ],
+  "_moe_C.topk_softplus_sqrt": [
+   "29d19b905b659212",
+   "clean"
   ]
  },
  "version": 1
